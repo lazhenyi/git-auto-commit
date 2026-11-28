@@ -1,0 +1,23 @@
+src/hook.ts
+  s_4fec576d6719f1::t_65a59281dc7606 364
+src/cli.ts
+  s_4fec576d6719f1::t_8070200000691c 316-328
+test/hook.test.ts
+  s_4fec576d6719f1::t_6c5a0b1188d2f3 35-38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "f2f4be4a6480c1ce5ea58ad9547dcef9ca60c643",
+  "prompts": {},
+  "sessions": {
+    "s_4fec576d6719f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1f78a-0f41-712b-a998-cb9e8de1b447",
+        "model": "deepseek-flash"
+      },
+      "human_author": "ZheyQAQ <zheyqaq@gmail.com>"
+    }
+  }
+}
