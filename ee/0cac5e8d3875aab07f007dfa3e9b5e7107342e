@@ -1,0 +1,19 @@
+test/cli.test.ts
+  s_4fec576d6719f1::t_e92ac9053ae831 9,706,743
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "ee0cac5e8d3875aab07f007dfa3e9b5e7107342e",
+  "prompts": {},
+  "sessions": {
+    "s_4fec576d6719f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1f78a-0f41-712b-a998-cb9e8de1b447",
+        "model": "deepseek-flash"
+      },
+      "human_author": "ZheyQAQ <zheyqaq@gmail.com>"
+    }
+  }
+}
