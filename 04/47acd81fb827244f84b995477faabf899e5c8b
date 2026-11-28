@@ -1,0 +1,111 @@
+test/prompt.test.ts
+  s_4fec576d6719f1::t_d291b2bfb1dfc8 1-44
+README.md
+  s_4fec576d6719f1::t_3cd7278fdf1656 277-279,318-319
+  s_4fec576d6719f1::t_bf7893153e8c32 108
+  s_4fec576d6719f1::t_fef2dbcc1dd8bd 79,144,165-166,221-223,363-366,371-372,396
+  s_4fec576d6719f1::t_ac143a16f20df1 305-306
+.github/workflows/release.yml
+  s_4fec576d6719f1::t_10c9089909c249 9,12-14,17-24,26,48-58,78-79
+  s_4fec576d6719f1::t_d44d1c815a3670 15-16,43,47,69,81-82
+  s_4fec576d6719f1::t_6a84f8f4dd5092 44,46
+test/template.test.ts
+  s_4fec576d6719f1::t_63361d4ffe9a1d 5,147
+  s_4fec576d6719f1::t_a34c56cbe1ca0e 45-60
+  s_4fec576d6719f1::t_9fdbd22615aa2f 66-70
+  s_4fec576d6719f1::t_2e939035e66519 61-65
+src/hook.ts
+  s_4fec576d6719f1::t_597d53776c67e0 362-366
+  s_4fec576d6719f1::t_7435e8dd2b8dd0 16,224-231,233,256,323,351-353,358-361,367,560-564,566,568,582-585,589,600-602,604,609
+  s_4fec576d6719f1::t_5faffce2857a41 567
+  s_4fec576d6719f1::t_adad626641dba0 569-571,586-588,603
+test/diff.test.ts
+  s_4fec576d6719f1::t_27e6b570ee15ca 168
+  s_4fec576d6719f1::t_fca318bfd6e810 25-34,41-42,115-121,129-136
+  s_4fec576d6719f1::t_ec4dbcd1d16159 13-14,137-153
+  s_4fec576d6719f1::t_9018393b5261b6 200-211,213-225
+src/config.ts
+  s_4fec576d6719f1::t_78360879ec4bab 163,171-210,213,219-252,415,461,472-473
+install.sh
+  s_4fec576d6719f1::t_bb7c9d1329b97e 117,119,123-124
+src/git.ts
+  s_4fec576d6719f1::t_716837b51ee123 275-276,278-280,282
+  s_4fec576d6719f1::t_22e7bebbfa4bc3 171-176,178-189,192-203,205,216,221
+  s_4fec576d6719f1::t_6d50bf6507835f 277
+test/cli.test.ts
+  s_4fec576d6719f1::t_496954217d8831 742
+  s_4fec576d6719f1::t_e20a4d17bad4c3 764-846,871-932
+  s_4fec576d6719f1::t_c6dea2037e091c 282-285
+  s_4fec576d6719f1::t_1df1c3d3b45fbc 149-150
+  s_4fec576d6719f1::t_e29e7bbe1cbf4c 847-870
+  s_4fec576d6719f1::t_2f85003b295e21 3,6-8,155-156,182,743
+src/diff.ts
+  s_4fec576d6719f1::t_caa6cfca6047ac 42-48,278-281
+src/commit.ts
+  s_4fec576d6719f1::t_e37ccb116abe4b 85-90
+  s_4fec576d6719f1::t_818d962078b287 375-378
+  s_4fec576d6719f1::t_ca24270a709d92 32,214-217,262,272
+  s_4fec576d6719f1::t_ed8080824a1563 53,210-213,218-229,390,395-397,400
+  s_4fec576d6719f1::t_8ac2e2620f87b5 322-338,340
+src/ui.ts
+  s_4fec576d6719f1::t_5b6419efd8047e 2,88-91
+test/ai.test.ts
+  s_4fec576d6719f1::t_a507ca1e00a6a0 97-128
+  s_4fec576d6719f1::t_55a18437303835 129
+test/hook.test.ts
+  s_4fec576d6719f1::t_f09a06d5528ef2 37
+  s_4fec576d6719f1::t_864c5c0c9961fe 28-31,34-36,75-91
+  s_4fec576d6719f1::t_93624ca063c379 92-94
+  s_4fec576d6719f1::t_f52c8ed7a13631 95-96
+src/cli.ts
+  s_4fec576d6719f1::t_f95ba8554278d9 49,123-125,165-182,229
+  s_4fec576d6719f1::t_99e6ead2b78f69 243
+  s_4fec576d6719f1::t_d3b444938ccc4e 310,463,467,469,477,502,506-514,518-523
+  s_4fec576d6719f1::t_b75ee7ef77300b 448
+  s_4fec576d6719f1::t_fe47f47e18f444 524
+src/message.ts
+  s_4fec576d6719f1::t_fd4ce7038b071d 530
+  s_4fec576d6719f1::t_bb707eae1b8e90 71-101,207-211,232-236,354-369,529,531
+package.json
+  s_4fec576d6719f1::t_4f16a8e1c4b76f 2-3,23-25,27,30
+  s_4fec576d6719f1::t_b5d6c198002234 33
+.github/workflows/ci.yml
+  s_4fec576d6719f1::t_2bb4f3f89811d3 13,17-23,35-36
+  s_4fec576d6719f1::t_9f6ad2ebea6e5e 30-33
+  s_4fec576d6719f1::t_dcbe2420fdaff3 8-10,39
+  s_4fec576d6719f1::t_d44d1c815a3670 25-26
+src/template.ts
+  s_4fec576d6719f1::t_464322abd60ae7 121,123-124
+  s_4fec576d6719f1::t_8ac32dfa9834d0 106-111,119-120,122,129
+  s_4fec576d6719f1::t_f123a8c6853fab 126-127
+  s_4fec576d6719f1::t_32c76c2b6a25ba 112-113
+  s_4fec576d6719f1::t_be270ca84ddc40 125
+src/ai.ts
+  s_4fec576d6719f1::t_bd41cfc611dbfa 143-144,150,168,184,187-193,249-250,254,277-290,368
+src/prompt.ts
+  s_4fec576d6719f1::t_76ded7da7ee00d 104,115-118,121,134
+  s_4fec576d6719f1::t_c4d74f32e18e6a 95-103,143-145,149-151,156-158
+src/types.ts
+  s_4fec576d6719f1::t_f7cf1c65e6e3cb 100-101,140-141
+test/message.test.ts
+  s_4fec576d6719f1::t_5bcaaef0de821d 100-123,177,195
+  s_4fec576d6719f1::t_9bd78859e0890b 178
+package-lock.json
+  s_4fec576d6719f1::t_ff19956180c6c3 2-3,8-9,20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "0447acd81fb827244f84b995477faabf899e5c8b",
+  "prompts": {},
+  "sessions": {
+    "s_4fec576d6719f1": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a1f78a-0f41-712b-a998-cb9e8de1b447",
+        "model": "deepseek-flash"
+      },
+      "human_author": "ZheyQAQ <zheyqaq@gmail.com>"
+    }
+  }
+}
