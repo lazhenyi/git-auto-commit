@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { git, repoRoot } from "./git.ts";
 import { resolveSettings } from "./config.ts";
-import { resolveTemplatePath } from "./template.ts";
+import { expandHome, resolveTemplatePath } from "./template.ts";
 import { runAutoCommit } from "./commit.ts";
 import { GacError, UsageError } from "./errors.ts";
 import type { CliFlags, Settings } from "./types.ts";
@@ -221,12 +221,16 @@ export async function runHook(options: HookRunOptions): Promise<HookRunResult> {
     return { code: 0, log: "skipped: stop_hook_active", committed: 0 };
   }
 
-  let root: string;
-  try {
-    root = repoRoot(cwdCandidates[0]);
-  } catch {
-    return { code: 0, log: "skipped: not a git repository", committed: 0 };
+  let root: string | undefined;
+  for (const candidate of cwdCandidates) {
+    try {
+      root = repoRoot(candidate);
+      break;
+    } catch {
+      // Try the next candidate: payload cwd values can be stale.
+    }
   }
+  if (!root) return { code: 0, log: "skipped: not a git repository", committed: 0 };
 
   const gitDir = absoluteGitDir(root);
   if (!gitDir) return { code: 0, log: "skipped: no git directory", committed: 0 };
@@ -249,7 +253,7 @@ export async function runHook(options: HookRunOptions): Promise<HookRunResult> {
     return { code: 0, log: "skipped: lock held", committed: 0 };
   }
 
-  const flags: CliFlags = { ...options.flags, yes: true, json: false };
+  const flags: CliFlags = { ...options.flags, yes: true, no: false, json: false };
   let settings: Settings;
   try {
     settings = resolveSettings({ flags, root }).settings;
@@ -316,6 +320,7 @@ const COMMIT_BOOLEAN_FLAGS: [keyof CliFlags, string][] = [
   ["noVerify", "--no-verify"],
   ["fallback", "--fallback"],
   ["push", "--push"],
+  ["stagedOnly", "--staged"],
   ["dryRun", "--dry-run"],
 ];
 
@@ -343,12 +348,23 @@ export function commitFlagArgs(flags: CliFlags): string[] {
     if (typeof value === "number") args.push(flag, String(value));
     else if (typeof value === "string" && value.trim()) args.push(flag, value);
   }
+  if (flags.exclude && flags.exclude.length > 0) {
+    args.push("--exclude", flags.exclude.join(","));
+  }
   if (flags.typeStyle === "plain") args.push("--plain");
   return args;
 }
 
-export function shellQuote(value: string): string {
-  if (/^[A-Za-z0-9_@%+=:,./\\-]+$/.test(value)) return value;
+export function shellQuote(
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const safe =
+    platform === "win32"
+      ? /^[A-Za-z0-9_@%+=:,./\\-]+$/
+      : /^[A-Za-z0-9_@%+=:,./-]+$/;
+  if (safe.test(value)) return value;
+  if (platform === "win32") return `"${value.replace(/"/g, '""')}"`;
   return `"${value.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
@@ -541,9 +557,18 @@ export function installHooks(options: HookInstallOptions): HookInstallResult[] {
   const env = options.env ?? process.env;
   const bin = options.bin ?? resolveSelfCommand(env);
   const embedFlags: CliFlags = { ...options.flags };
-  if (embedFlags.templateFile && embedFlags.templateFile.trim()) {
-    embedFlags.templateFile = resolveTemplatePath(embedFlags.templateFile, options.root, env);
+  const templateFile = embedFlags.templateFile?.trim();
+  const userScopedTemplate =
+    options.scope === "user" && Boolean(templateFile) && !isAbsolute(expandHome(templateFile ?? "", env));
+  if (templateFile) {
+    embedFlags.templateFile = resolveTemplatePath(templateFile, options.root, env);
   }
+  const templateNote = userScopedTemplate
+    ? "This user-scope hook uses a repository-relative template; it was converted to an absolute path and will be used in every repository."
+    : undefined;
+  const pushNote = options.flags.push
+    ? "This hook will push after every agent turn (--push)."
+    : undefined;
   const commitArgs = commitFlagArgs(embedFlags);
   const results: HookInstallResult[] = [];
 
@@ -554,7 +579,14 @@ export function installHooks(options: HookInstallOptions): HookInstallResult[] {
       const existed = existsSync(file);
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, source, "utf8");
-      results.push({ agent, file, action: existed ? "updated" : "installed" });
+      results.push({
+        agent,
+        file,
+        action: existed ? "updated" : "installed",
+        ...(templateNote || pushNote
+          ? { note: [templateNote, pushNote].filter(Boolean).join("\n") }
+          : {}),
+      });
       continue;
     }
 
@@ -565,11 +597,16 @@ export function installHooks(options: HookInstallOptions): HookInstallResult[] {
     const command = [shellQuote(bin), "hook", "run", "--agent", agent, ...commitArgs.map((arg) => shellQuote(arg))]
       .join(" ");
     const action = mergeStopHook(file, agent, command);
+    const notes = [
+      agent === "codex" ? ensureCodexHooksEnabled(env) : undefined,
+      templateNote,
+      pushNote,
+    ].filter((note): note is string => Boolean(note));
     results.push({
       agent,
       file,
       action,
-      ...(agent === "codex" ? { note: ensureCodexHooksEnabled(env) } : {}),
+      ...(notes.length > 0 ? { note: notes.join("\n") } : {}),
     });
   }
 

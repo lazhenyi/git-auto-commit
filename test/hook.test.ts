@@ -25,8 +25,16 @@ test("commit flags are serialized for the generated hook command", () => {
     ["--split", "--select", "--lang", "zh", "--max-diff-chars", "9000"],
   );
   assert.deepEqual(commitFlagArgs({}), []);
+  assert.deepEqual(
+    commitFlagArgs({ stagedOnly: true, exclude: ["dist/**", "*.lock"] }),
+    ["--staged", "--exclude", "dist/**,*.lock"],
+  );
   assert.equal(shellQuote("/home/me/bin/gac"), "/home/me/bin/gac");
   assert.equal(shellQuote("/home/me/my bin/gac"), '"/home/me/my bin/gac"');
+  assert.equal(shellQuote('C:\\Program Files\\gac.exe', "win32"), '"C:\\Program Files\\gac.exe"');
+  assert.equal(shellQuote('a"b', "win32"), '"a""b"');
+  assert.equal(shellQuote('a"b', "linux"), '"a\\"b"');
+  assert.equal(shellQuote("a\\b", "linux"), '"a\\\\b"');
 });
 
 test("the OpenCode plugin embeds the binary and listens for session.idle", () => {
@@ -59,6 +67,28 @@ test("hook run commits silently and writes a log", async () => {
 
     const log = readFileSync(join(repo.path, ".git", "gac-hook.log"), "utf8");
     assert.match(log, /\[claude\] committed 1: .* feat: add hooked change/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("hook run falls back to another cwd candidate and stays silent", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "feat", subject: "fallback cwd" }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("fallback.txt", "x\n");
+    const result = await runCli(
+      ["hook", "run", "--agent", "claude", "--debug", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      {
+        cwd: repo.path,
+        input: JSON.stringify({ cwd: "/nonexistent/gac-probe", hook_event_name: "Stop" }),
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.equal(repo.subjects().at(-1), "feat: fallback cwd");
   } finally {
     await server.close();
   }

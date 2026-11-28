@@ -1,6 +1,6 @@
 {
-  "name": "git-auto-commit",
-  "version": "0.2.0",
+  "name": "@lazhenyi/git-auto-commit",
+  "version": "0.2.1",
   "description": "AI-powered `git auto commit`: read your diff, write the commit message, commit for you.",
   "license": "MIT",
   "author": "ZhenYi",
@@ -20,13 +20,17 @@
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
-    "node": ">=20.11"
+    "node": ">=22.18"
   },
   "scripts": {
+    "prepack": "npm run build",
     "build": "tsc -p tsconfig.build.json",
     "dev": "node src/cli.ts",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build:bin": "node scripts/build-binary.ts",
     "build:bin:all": "node scripts/build-binary.ts --all",

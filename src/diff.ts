@@ -38,8 +38,14 @@ export function globToRegExp(pattern: string): RegExp {
     const char = pattern.charAt(i);
     if (char === "*") {
       if (pattern[i + 1] === "*") {
-        out += ".*";
         i += 1;
+        if (pattern[i + 1] === "/") {
+          // `**/` also matches zero directories, like gitignore.
+          out += "(?:.*/)?";
+          i += 1;
+        } else {
+          out += ".*";
+        }
       } else {
         out += "[^/]*";
       }
@@ -132,7 +138,6 @@ export async function synthesizeUntrackedSegment(
       const target = await readlink(absolute);
       return {
         path: file.path,
-        untracked: true,
         text: [
           `diff --git a/${file.path} b/${file.path}`,
           "new file mode 120000",
@@ -147,7 +152,6 @@ export async function synthesizeUntrackedSegment(
     if (info.size > 2 * 1024 * 1024) {
       return {
         path: file.path,
-        untracked: true,
         text: `new file: ${file.path} (${formatBytes(info.size)}, binary or too large to include)`,
       };
     }
@@ -155,7 +159,6 @@ export async function synthesizeUntrackedSegment(
     if (isBinaryContent(buffer)) {
       return {
         path: file.path,
-        untracked: true,
         text: `new file: ${file.path} (binary, ${formatBytes(info.size)})`,
       };
     }
@@ -170,7 +173,6 @@ export async function synthesizeUntrackedSegment(
     const body = lines.map((line) => `+${line}`).join("\n");
     return {
       path: file.path,
-      untracked: true,
       text: [
         `diff --git a/${file.path} b/${file.path}`,
         "new file mode 100644",
@@ -273,10 +275,10 @@ export async function collectDiff(options: CollectDiffOptions): Promise<DiffBund
   }));
 
   const raw = diffText(options.root, options.stagedOnly);
-  const segments = splitDiffSegments(raw).filter((segment) => {
-    const file = files.find((candidate) => candidate.path === segment.path);
-    return !file?.excluded;
-  });
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const segments = splitDiffSegments(raw).filter(
+    (segment) => !byPath.get(segment.path)?.excluded,
+  );
 
   const untracked = files.filter((file) => file.status === "untracked" && !file.excluded);
   for (const file of untracked) {

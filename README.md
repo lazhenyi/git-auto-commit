@@ -76,7 +76,7 @@ codesign --force --sign - ~/.local/bin/gac
 
 ### From source
 
-Requires Node.js ≥ 20.11. Building a standalone binary additionally requires
+Requires Node.js ≥ 22.18. Building a standalone binary additionally requires
 [Bun](https://bun.sh).
 
 ```bash
@@ -105,7 +105,7 @@ git auto-commit -y
 ```
 
 `gac -y` never prompts. In a non-interactive environment (stdin is not a TTY), `gac` aborts unless
-`--yes` is given.
+`--yes` is given; that abort exits 0, so use `--no` when the command should fail instead.
 
 ## Providers
 
@@ -141,6 +141,7 @@ gac hook status                 Show which agents have the hook installed
 | Option | Effect |
 | --- | --- |
 | `-y, --yes` | Commit without asking |
+| `--no` | Never prompt; exit 1 when there is something to commit (CI gate) |
 | `-n, --dry-run` | Print the message, stage and commit nothing |
 | `-s, --staged` | Commit only what is already staged (default: the whole work tree) |
 | `--split`, `--batches` | Let the model split the change into several commits |
@@ -161,7 +162,8 @@ gac hook status                 Show which agents have the hook installed
 | `--debug` | Show HTTP and retry details |
 
 Run `gac --help` for the full list. During confirmation you can answer `e` to edit the message in
-`$EDITOR`.
+`$EDITOR`. In `--json` mode the prompt is written to stderr so stdout stays machine-readable;
+`--no` never prompts and exits with code 1 when a commit is pending.
 
 ## Configuration
 
@@ -216,6 +218,9 @@ gac --split           # commit everything, but in several commits
 - Files that were already staged are not swept in; every commit is restricted to its own paths.
 - After committing, `gac` prints `Left uncommitted N file(s): ...`; `--json` exposes `uncommitted`.
 - If the model selects no file, `gac` fails instead of falling back to "commit everything".
+- `--staged --select` refuses to run when a selected file also has unstaged edits: git always takes
+  the work-tree version for path-restricted commits, so the index could not be honoured. Stage the
+  work-tree version, or use one of the two flags without the other.
 
 Selection is file-level: `gac` does not split hunks inside a single file.
 
@@ -269,7 +274,9 @@ Details:
   `{emoji}`, and the conventional-commit lint warnings are skipped.
 - Empty `()` or `[]` left behind by an empty scope are removed; unknown placeholders stay untouched.
 - Paths in `templateFile` / `--template` are resolved against the repository root (absolute paths and
-  `~/` work too). When installing agent hooks, relative paths are converted to absolute ones.
+  `~/` work too). When installing agent hooks, relative paths are converted to absolute ones; a
+  user-scope hook with a relative path is therefore tied to the repository it was installed from,
+  and `gac hook install` warns about it.
 - `template` (inline) wins over `templateFile` in the same layer; higher configuration layers win
   over lower ones.
 
@@ -295,7 +302,8 @@ gac hook uninstall --agent all
 
 Installation merges instead of overwriting: existing hooks stay in place, reinstalling replaces only
 `gac`'s entry, and the original file is copied to `.gac.bak`. The generated command uses the absolute
-path of the `gac` executable.
+path of the `gac` executable when `gac` is a standalone binary; when it is launched through `node`,
+the hook falls back to `gac` on `PATH`.
 
 Safety rules:
 
@@ -307,6 +315,8 @@ Safety rules:
   Results go to `.git/gac-hook.log`.
 - Disable temporarily with `GAC_HOOK_DISABLED=1`.
 - Codex needs `[features] hooks = true`; the installer warns when it is missing.
+- Hook command quoting is POSIX-style by default and Windows-aware for paths with spaces. If your
+  agent runs hooks through `cmd.exe` rather than a POSIX shell, verify the generated command once.
 
 ## How it works
 
@@ -350,12 +360,16 @@ gac -y --push
 }
 ```
 
-Exit codes: `0` success, `1` runtime failure, `2` usage error. With `--json`, stdout contains only
-JSON.
+Exit codes: `0` success, `1` runtime failure or `--no` with pending changes, `2` usage error. With
+`--json`, stdout contains only JSON; on failure it is an `{"error":{"message","hint","code"}}`
+object, and the fields `skippedReason`, `uncommitted` and `usage` are always present (`null` or `[]`
+when empty).
 
 ## Limitations
 
 - Text diffs only; binary files appear by name.
+- `--staged` cannot honour the index for path-restricted commits; `--staged --select` therefore fails
+  when a selected file has unstaged edits.
 - `--split` runs the pre-commit hook once per commit, so tools like lint-staged must accept partial
   staging.
 - No `--amend` or rebase support; `gac` only creates new commits.
@@ -379,7 +393,7 @@ split commits, agent hooks, and the standalone binary (skipped when Bun is not i
 ### Library usage
 
 ```ts
-import { repoRoot, resolveSettings, runAutoCommit } from "git-auto-commit";
+import { repoRoot, resolveSettings, runAutoCommit } from "@lazhenyi/git-auto-commit";
 
 const root = repoRoot();
 const { settings } = resolveSettings({ root });

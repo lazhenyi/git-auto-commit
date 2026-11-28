@@ -29,7 +29,7 @@ import {
 } from "./message.ts";
 import { buildMessages } from "./prompt.ts";
 import { localDate } from "./template.ts";
-import type { CommitPlanItem, Message, Settings } from "./types.ts";
+import type { CommitPlanItem, FileChange, Message, Settings } from "./types.ts";
 import { color, confirm, log, printMessage, setJsonMode } from "./ui.ts";
 
 export interface RunOptions {
@@ -50,7 +50,7 @@ export interface RunResult {
   messages: Message[];
   committed: CommittedEntry[];
   pushed: boolean;
-  skippedReason?: "no-changes" | "dry-run" | "declined";
+  skippedReason?: "no-changes" | "dry-run" | "declined" | "gated";
   /** Changed files the model chose not to commit (`--select`). */
   uncommitted?: string[];
   usage?: { inputTokens?: number; outputTokens?: number };
@@ -80,6 +80,12 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
       pushed: false,
       skippedReason: "no-changes",
     };
+  }
+
+  // `--no` is a CI gate: abort before spending a model call or touching the index.
+  if (settings.neverPrompt) {
+    log.info("Aborted: --no was given.");
+    return { root, plan: [], messages: [], committed: [], pushed: false, skippedReason: "gated" };
   }
 
   log.step(`Collecting diff for ${files.length} file${files.length === 1 ? "" : "s"}`);
@@ -201,6 +207,26 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
   }
 
   let finalMessages: Message[] = formatted;
+
+  // `git commit -- <paths>` always takes the work-tree version of the path, so
+  // `--staged --select` would silently commit unstaged hunks. Refuse instead.
+  if (settings.stagedOnly && settings.select) {
+    const dirty = pathsWithUnstagedChanges(
+      root,
+      commitPaths([...selectedFiles], bundle.files),
+    );
+    if (dirty.length > 0) {
+      throw new GacError(
+        `Cannot commit only the index: ${dirty.join(", ")} also have unstaged edits.`,
+        {
+          hint:
+            "git takes the work-tree version for path-restricted commits. " +
+            "Stage the work-tree changes (`git add <paths>`), or drop --staged or --select.",
+        },
+      );
+    }
+  }
+
   if (!settings.yes) {
     const answer = await confirm(`Commit${plan.length > 1 ? ` ${plan.length} times` : ""}?`, {
       allowEdit: plan.length === 1,
@@ -226,15 +252,6 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     stageAll(root);
   }
 
-  if (settings.stagedOnly && settings.select) {
-    const dirty = pathsWithUnstagedChanges(root, [...selectedFiles]);
-    if (dirty.length > 0) {
-      log.warn(
-        `Selected files have unstaged edits (${dirty.join(", ")}); the work tree version will be committed.`,
-      );
-    }
-  }
-
   const committed: CommittedEntry[] = [];
   for (let index = 0; index < plan.length; index += 1) {
     const item = plan[index] as CommitPlanItem;
@@ -242,7 +259,7 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     const isLast = index === plan.length - 1;
     // In select mode every commit is restricted to its own files, so staged
     // leftovers the model did not choose are never swept in.
-    const paths = settings.select || !isLast ? item.files : undefined;
+    const paths = settings.select || !isLast ? commitPaths(item.files, bundle.files) : undefined;
 
     log.step(
       plan.length > 1
@@ -252,7 +269,7 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
 
     try {
       if (settings.select && !settings.stagedOnly) {
-        stagePaths(root, item.files);
+        stagePaths(root, commitPaths(item.files, bundle.files));
       }
       const sha = commit({
         cwd: root,
@@ -302,8 +319,25 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
   };
 }
 
+/**
+ * Renames are two paths to git: the new path and the deletion of the old one.
+ * A path-restricted commit must include both, otherwise the deletion is left
+ * staged for a later commit (or forever).
+ */
+function commitPaths(paths: string[], files: FileChange[]): string[] {
+  if (paths.length === 0) return paths;
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const out = new Set<string>();
+  for (const path of paths) {
+    out.add(path);
+    const file = byPath.get(path);
+    if (file?.status === "renamed" && file.from) out.add(file.from);
+  }
+  return [...out];
+}
+
 function stripHeader(subject: string, type: string | undefined): string {
-  const pattern = new RegExp(`^(?:\\p{Emoji_Presentation}\\s*)?${type ?? "[a-z]+"}(?:\\([^)]*\\))?!?:\\s*`, "u");
+  const pattern = new RegExp(`^(?:\\p{Emoji}\\uFE0F?\\s*)?${type ?? "[a-z]+"}(?:\\([^)]*\\))?!?:\\s*`, "u");
   return subject.replace(pattern, "").trim();
 }
 
@@ -338,7 +372,10 @@ function printPlan(
 
 /** Opens $EDITOR on the draft message. Returns undefined when nothing is left. */
 export function editMessage(message: Message, env: NodeJS.ProcessEnv = process.env): Message | undefined {
-  const editor = env.VISUAL?.trim() || env.EDITOR?.trim() || "vi";
+  const editor =
+    env.VISUAL?.trim() ||
+    env.EDITOR?.trim() ||
+    (process.platform === "win32" ? "notepad" : "vi");
   const dir = mkdtempSync(join(tmpdir(), "gac-"));
   const file = join(dir, "COMMIT_EDITMSG");
   const draft = `${message.subject}\n${message.body ? `\n${message.body}\n` : ""}`;
@@ -350,16 +387,17 @@ export function editMessage(message: Message, env: NodeJS.ProcessEnv = process.e
     if (result.status !== 0) throw new GacError(`The editor exited with code ${result.status}.`);
 
     const edited = readFileSync(file, "utf8")
-      .split("\n")
-      .filter((line) => !line.startsWith("#"))
-      .join("\n")
+      .replace(/\r\n/g, "\n")
       .trim();
     if (!edited) return undefined;
 
     const [header, ...rest] = edited.split("\n");
+    const subject = (header ?? "").trim();
+    // An empty first line is how a user cancels the edit.
+    if (!subject) return undefined;
     const body = rest.join("\n").trim();
     return {
-      subject: (header ?? "").trim(),
+      subject,
       ...(body ? { body } : {}),
     };
   } finally {

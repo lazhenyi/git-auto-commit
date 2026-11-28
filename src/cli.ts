@@ -46,6 +46,7 @@ const VALUE_FLAGS: Record<string, keyof CliFlags> = {
 const BOOLEAN_FLAGS: Record<string, { key: keyof CliFlags; value: boolean }> = {
   "--yes": { key: "yes", value: true },
   "-y": { key: "yes", value: true },
+  "--no": { key: "no", value: true },
   "--force": { key: "force", value: true },
   "--dry-run": { key: "dryRun", value: true },
   "-n": { key: "dryRun", value: true },
@@ -119,7 +120,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
 
     const booleanFlag = BOOLEAN_FLAGS[name];
     if (booleanFlag) {
-      (flags as Record<string, unknown>)[booleanFlag.key] = booleanFlag.value;
+      const value =
+        inline === undefined ? booleanFlag.value : parseInlineBoolean(name, inline);
+      (flags as Record<string, unknown>)[booleanFlag.key] = value;
       continue;
     }
 
@@ -157,6 +160,24 @@ export function parseArgs(argv: string[]): ParsedArgs {
 function splitInline(arg: string): [string, string] {
   const index = arg.indexOf("=");
   return [arg.slice(0, index), arg.slice(index + 1)];
+}
+
+function parseInlineBoolean(name: string, value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  throw new UsageError(`${name} expects true or false, got "${value}".`);
+}
+
+/** Whether `--json` was requested, including when parsing itself failed. */
+function jsonRequested(argv: string[]): boolean {
+  for (const arg of argv) {
+    if (arg === "--json") return true;
+    if (arg.startsWith("--json=")) {
+      return ["1", "true", "yes", "on"].includes(arg.slice("--json=".length).toLowerCase());
+    }
+  }
+  return false;
 }
 
 function helpText(): string {
@@ -205,7 +226,7 @@ ${color.bold("Message")}
 
 ${color.bold("Behaviour")}
   -y, --yes                     Do not ask for confirmation
-      --no                      Never prompt, always abort (useful in CI gates)
+      --no                      Never prompt; exit 1 if a commit is pending
   -n, --dry-run                 Print the message but do not commit
       --no-verify               Pass --no-verify to git commit
       --fallback                Build a heuristic message if the model fails
@@ -219,6 +240,7 @@ ${color.bold("Agent hooks")}
       --agent <name>            claude, codex, opencode, or all (default: all)
       --user                    Install for the current user (default)
       --project                 Install into this repository only
+      --strict                  Make \`hook run\` exit non-zero when a commit fails
     Commit behaviour flags (--split, --select, --emoji, --lang, ...) are baked
     into the generated hook. Runs after a turn ends, skips merges/rebases and
     concurrent runs, logs to .git/gac-hook.log.
@@ -285,7 +307,7 @@ async function hookCommand(positionals: string[], flags: CliFlags): Promise<numb
       ...(payload ? { stdin: payload } : {}),
       strict: flags.strict === true,
     });
-    if (flags.debug === true || process.env.GAC_HOOK_DEBUG) log.info(color.gray(result.log));
+    if (flags.debug === true || process.env.GAC_HOOK_DEBUG) log.debug(result.log);
     return result.code;
   }
 
@@ -423,7 +445,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   const { settings } = resolveSettings({ flags, root, warn: log.warn });
-  if (!settings.ai.apiKey) {
+  if (!settings.ai.apiKey && !settings.fallback && !settings.neverPrompt) {
     throw new GacError("No API key found.", {
       hint:
         "Set GAC_API_KEY (or OPENAI_API_KEY / ANTHROPIC_API_KEY), or pass --api-key.\n" +
@@ -438,13 +460,13 @@ async function main(argv: string[]): Promise<number> {
       `${JSON.stringify(
         {
           root: result.root,
-          skippedReason: result.skippedReason,
+          skippedReason: result.skippedReason ?? null,
           plan: result.plan,
           messages: result.messages,
           committed: result.committed,
-          uncommitted: result.uncommitted,
+          uncommitted: result.uncommitted ?? [],
           pushed: result.pushed,
-          usage: result.usage,
+          usage: result.usage ?? null,
         },
         null,
         2,
@@ -452,7 +474,7 @@ async function main(argv: string[]): Promise<number> {
     );
   }
 
-  return 0;
+  return result.skippedReason === "gated" ? 1 : 0;
 }
 
 const isMain = (() => {
@@ -477,13 +499,29 @@ if (isMain) {
       process.exitCode = code;
     })
     .catch((error: unknown) => {
+      const wantsJson = jsonRequested(process.argv.slice(2));
       if (error instanceof GacError) {
         log.error(error.message);
         if (error.hint) log.hint(error.hint);
+        if (wantsJson) {
+          process.stdout.write(
+            `${JSON.stringify(
+              { error: { message: error.message, hint: error.hint ?? null, code: error.exitCode } },
+              null,
+              2,
+            )}\n`,
+          );
+        }
         process.exitCode = error.exitCode;
         return;
       }
-      log.error(error instanceof Error ? error.stack ?? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      log.error(error instanceof Error ? error.stack ?? message : message);
+      if (wantsJson) {
+        process.stdout.write(
+          `${JSON.stringify({ error: { message, hint: null, code: 1 } }, null, 2)}\n`,
+        );
+      }
       process.exitCode = 1;
     });
 }

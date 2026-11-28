@@ -160,6 +160,7 @@ function sanitizeFileConfig(file: ConfigFile, path: string): ConfigFile {
       process.stderr.write(`! ignored unknown config key "${key}" in ${path}\n`);
       continue;
     }
+
     if (key === "exclude") {
       if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
         throw new UsageError(`"exclude" in ${path} must be an array of glob strings.`);
@@ -167,14 +168,87 @@ function sanitizeFileConfig(file: ConfigFile, path: string): ConfigFile {
       out.exclude = value as string[];
       continue;
     }
-    if (key === "language" && typeof value === "string") {
-      out.language = value;
+
+    if (key === "provider") {
+      if (typeof value !== "string") invalidValue(path, key, "a string");
+      const provider = value.trim().toLowerCase();
+      if (provider !== "openai" && provider !== "anthropic") {
+        throw new UsageError(
+          `"provider" in ${path} must be "openai" or "anthropic", got "${value}".`,
+          "Fix the file, or delete the key to use the default.",
+        );
+      }
+      out.provider = provider;
       continue;
     }
+
+    if (key === "typeStyle") {
+      if (value !== "conventional" && value !== "plain") {
+        throw new UsageError(
+          `"typeStyle" in ${path} must be "conventional" or "plain", got ${JSON.stringify(value)}.`,
+          "Fix the file, or delete the key to use the default.",
+        );
+      }
+      out.typeStyle = value;
+      continue;
+    }
+
+    if (STRING_KEYS.has(key)) {
+      if (typeof value !== "string") invalidValue(path, key, "a string");
+      (out as Record<string, unknown>)[key] = value;
+      continue;
+    }
+
+    if (NUMBER_KEYS.has(key)) {
+      if (typeof value !== "number" || !Number.isFinite(value)) invalidValue(path, key, "a number");
+      (out as Record<string, unknown>)[key] = value;
+      continue;
+    }
+
+    if (BOOLEAN_KEYS.has(key)) {
+      if (typeof value !== "boolean") invalidValue(path, key, "true or false");
+      (out as Record<string, unknown>)[key] = value;
+      continue;
+    }
+
     (out as Record<string, unknown>)[key] = value;
   }
   return out;
 }
+
+function invalidValue(path: string, key: string, expected: string): never {
+  throw new UsageError(
+    `Invalid "${key}" in ${path}: expected ${expected}.`,
+    "Fix the value, or delete the key to use the default.",
+  );
+}
+
+const STRING_KEYS: ReadonlySet<string> = new Set([
+  "baseUrl",
+  "model",
+  "apiKey",
+  "language",
+  "instructions",
+  "template",
+  "templateFile",
+]);
+
+const NUMBER_KEYS: ReadonlySet<string> = new Set([
+  "temperature",
+  "maxTokens",
+  "timeoutMs",
+  "maxDiffChars",
+]);
+
+const BOOLEAN_KEYS: ReadonlySet<string> = new Set([
+  "split",
+  "select",
+  "emoji",
+  "noVerify",
+  "fallback",
+  "stagedOnly",
+  "push",
+]);
 
 function inferProvider(file: ConfigFile, env: NodeJS.ProcessEnv): Provider {
   if (file.provider) {
@@ -338,13 +412,13 @@ export function resolveSettings(input: ResolveSettingsInput): ResolvedSettings {
     fallback: layered.fallback ?? DEFAULTS.fallback,
     stagedOnly: layered.stagedOnly ?? DEFAULTS.stagedOnly,
     yes: flags.yes ?? false,
+    neverPrompt: flags.no ?? false,
     dryRun: flags.dryRun ?? false,
     push: layered.push ?? false,
     json: flags.json ?? false,
     debug: flags.debug ?? parseBoolean(env.GAC_DEBUG) ?? false,
     ...(flags.forceType ? { forceType: flags.forceType } : {}),
     ...(flags.forceScope ? { forceScope: flags.forceScope } : {}),
-    ...(flags.configPath ? { configPath: flags.configPath } : {}),
   };
 
   const sources = {
@@ -384,6 +458,7 @@ export function redactSettings(settings: Settings): Record<string, unknown> {
     language: settings.language,
     maxDiffChars: settings.maxDiffChars,
     split: settings.split,
+    select: settings.select,
     emoji: settings.emoji,
     noVerify: settings.noVerify,
     typeStyle: settings.typeStyle,
@@ -394,5 +469,7 @@ export function redactSettings(settings: Settings): Record<string, unknown> {
     fallback: settings.fallback,
     stagedOnly: settings.stagedOnly,
     push: settings.push,
+    ...(settings.forceType ? { forceType: settings.forceType } : {}),
+    ...(settings.forceScope ? { forceScope: settings.forceScope } : {}),
   };
 }

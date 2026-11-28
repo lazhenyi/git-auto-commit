@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline/promises";
-import { stdin, stdout } from "node:process";
+import { stdin, stdout, stderr } from "node:process";
 
 const useColor =
   !!stdout.isTTY && process.env.NO_COLOR === undefined && process.env.TERM !== "dumb";
@@ -85,7 +85,10 @@ export async function confirm(
   }
 
   const choices = options.allowEdit ? "[Y/n/e] " : "[Y/n] ";
-  const rl = createInterface({ input: stdin, output: stdout });
+  // In --json mode stdout is reserved for the machine-readable result, so the
+  // prompt has to go to stderr even though stdin is still the same TTY.
+  const output = jsonMode ? stderr : stdout;
+  const rl = createInterface({ input: stdin, output });
   try {
     for (;;) {
       const answer = (await rl.question(`${question} ${choices}`)).trim().toLowerCase();

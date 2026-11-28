@@ -10,7 +10,8 @@ import {
   synthesizeUntrackedSegment,
   truncateSegments,
 } from "../src/diff.ts";
-import { parseNumstat, parseStatusZ } from "../src/git.ts";
+import { collectChanges, parseNumstatZ, parseStatusZ } from "../src/git.ts";
+import { makeRepo } from "./helpers.ts";
 
 test("globToRegExp handles *, **, ? and braces", () => {
   assert.ok(globToRegExp("*.lock").test("pnpm.lock"));
@@ -21,12 +22,24 @@ test("globToRegExp handles *, **, ? and braces", () => {
   assert.ok(!globToRegExp("*.{js,ts}").test("a.css"));
 });
 
+test("**/ matches zero or more directories like gitignore", () => {
+  assert.ok(globToRegExp("**/*.ts").test("index.ts"));
+  assert.ok(globToRegExp("**/*.ts").test("src/index.ts"));
+  assert.ok(globToRegExp("**/foo").test("foo"));
+  assert.ok(globToRegExp("**/foo").test("a/b/foo"));
+  assert.ok(globToRegExp("a/**/b").test("a/b"));
+  assert.ok(globToRegExp("a/**/b").test("a/x/y/b"));
+  assert.ok(!globToRegExp("a/**/b").test("a/xb"));
+});
+
 test("isExcluded matches basenames for bare patterns and paths otherwise", () => {
   assert.ok(isExcluded("package-lock.json", ["package-lock.json"]));
   assert.ok(isExcluded("web/package-lock.json", ["package-lock.json"]));
   assert.ok(isExcluded("dist/app.js", ["dist/**"]));
   assert.ok(!isExcluded("src/app.js", ["dist/**"]));
   assert.ok(!isExcluded("src/app.ts", ["*.lock"]));
+  assert.ok(isExcluded("index.ts", ["**/*.ts"]));
+  assert.ok(isExcluded("src/index.ts", ["**/*.ts"]));
 });
 
 const rawDiff = [
@@ -99,8 +112,13 @@ test("parseStatusZ understands modifications, untracked files and renames", () =
   ]);
 });
 
-test("parseNumstat reads counts and marks binary files", () => {
-  const entries = parseNumstat("10\t2\tsrc/a.ts\n-\t-\tlogo.png\n");
+test("parseNumstatZ reads counts, binary files and renames", () => {
+  const raw =
+    "10\t2\tsrc/a.ts\0" +
+    "-\t-\tlogo.png\0" +
+    "5\t1\t\0src/old.ts\0src/new.ts\0" +
+    "1\t0\tsrc/a\tb.ts\0";
+  const entries = parseNumstatZ(raw);
   assert.deepEqual(entries[0], {
     path: "src/a.ts",
     insertions: 10,
@@ -108,6 +126,31 @@ test("parseNumstat reads counts and marks binary files", () => {
     binary: false,
   });
   assert.equal(entries[1]?.binary, true);
+  assert.deepEqual(entries[2], {
+    path: "src/new.ts",
+    from: "src/old.ts",
+    insertions: 5,
+    deletions: 1,
+    binary: false,
+  });
+  assert.equal(entries[3]?.path, "src/a\tb.ts");
+});
+
+test("renames keep their numstat counts and leave no phantom old file", () => {
+  const repo = makeRepo();
+  repo.write("old.txt", "a\nb\n");
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "base");
+  repo.git("mv", "old.txt", "new.txt");
+  repo.write("new.txt", "a\nb\nc\n");
+
+  const files = collectChanges(repo.path, false);
+  assert.equal(files.find((file) => file.path === "old.txt"), undefined);
+  const renamed = files.find((file) => file.path === "new.txt");
+  assert.equal(renamed?.status, "renamed");
+  assert.equal(renamed?.from, "old.txt");
+  assert.equal(renamed?.insertions, 1);
+  assert.equal(renamed?.deletions, 0);
 });
 
 test("untracked files become readable patches", async () => {
@@ -122,7 +165,7 @@ test("untracked files become readable patches", async () => {
     excluded: false,
   });
   assert.ok(segment);
-  assert.equal(segment?.untracked, true);
+  assert.equal(segment?.path, "hello.txt");
   assert.match(segment?.text ?? "", /^\+\+\+ b\/hello\.txt/m);
   assert.match(segment?.text ?? "", /^\+one$/m);
 
@@ -154,20 +197,29 @@ test("untracked files larger than the per-file cap are truncated", async () => {
   assert.match(segment?.text ?? "", /truncated/);
 });
 
-test("untracked symlinks are shown as links, not as their target contents", async () => {
-  const root = mkdtempSync(join(tmpdir(), "gac-diff-"));
-  writeFileSync(join(root, "target.txt"), "secret contents\n", "utf8");
-  symlinkSync("target.txt", join(root, "link.txt"));
+test(
+  "untracked symlinks are shown as links, not as their target contents",
+  {
+    skip:
+      process.platform === "win32"
+        ? "creating symlinks needs extra privileges on Windows"
+        : false,
+  },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "gac-diff-"));
+    writeFileSync(join(root, "target.txt"), "secret contents\n", "utf8");
+    symlinkSync("target.txt", join(root, "link.txt"));
 
-  const segment = await synthesizeUntrackedSegment(root, {
-    path: "link.txt",
-    status: "untracked",
-    insertions: 0,
-    deletions: 0,
-    binary: false,
-    excluded: false,
-  });
-  assert.match(segment?.text ?? "", /new file mode 120000/);
-  assert.match(segment?.text ?? "", /^\+target\.txt$/m);
-  assert.doesNotMatch(segment?.text ?? "", /secret contents/);
-});
+    const segment = await synthesizeUntrackedSegment(root, {
+      path: "link.txt",
+      status: "untracked",
+      insertions: 0,
+      deletions: 0,
+      binary: false,
+      excluded: false,
+    });
+    assert.match(segment?.text ?? "", /new file mode 120000/);
+    assert.match(segment?.text ?? "", /^\+target\.txt$/m);
+    assert.doesNotMatch(segment?.text ?? "", /secret contents/);
+  },
+);

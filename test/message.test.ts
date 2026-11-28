@@ -97,6 +97,30 @@ test("message headers are parsed from a full message field", () => {
   assert.match(plan[0]?.body ?? "", /BREAKING CHANGE/);
 });
 
+test("a conventional header in subject is recovered instead of duplicated", () => {
+  const plan = normalizePlan(
+    { commits: [{ type: "feat", subject: "feat(api): add retry", files: ["src/a.ts"] }] },
+    { files, split: false },
+  );
+  assert.equal(plan[0]?.type, "feat");
+  assert.equal(plan[0]?.scope, "api");
+  assert.equal(plan[0]?.subject, "add retry");
+  assert.equal(formatMessage(plan[0]!).subject, "feat(api): add retry");
+
+  const typed = normalizePlan(
+    { commits: [{ type: "fix(ui)", subject: "repair" }] },
+    { files, split: false },
+  );
+  assert.equal(typed[0]?.type, "fix");
+  assert.equal(typed[0]?.scope, "ui");
+
+  const sentence = normalizePlan(
+    { commits: [{ subject: "Fix login: handle 429" }] },
+    { files, split: false },
+  );
+  assert.equal(sentence[0]?.subject, "Fix login: handle 429");
+});
+
 test("unknown types fall back to chore and aliases are normalized", () => {
   const plan = normalizePlan(
     { commits: [{ type: "feature", subject: "x" }, { type: "bugfix", subject: "y" }, { subject: "z" }] },
@@ -150,6 +174,8 @@ test("validateMessage flags linter-hostile subjects", () => {
     validateMessage({ subject: "feat: x", body: "y".repeat(120) }).join(),
     /longer than 100/,
   );
+  assert.match(validateMessage({ subject: "✨ feat: add thing." }).join(), /period/);
+  assert.match(validateMessage({ subject: "♻️ refactor: cleanup." }).join(), /period/);
 });
 
 test("long subjects are cut at a word boundary", () => {
@@ -166,6 +192,7 @@ test("language detection follows the recent history", () => {
   assert.equal(inferLanguage(["feat: add login", "fix: crash"]), "en");
   assert.equal(inferLanguage(["feat: 新增登录", "fix: 修复崩溃", "docs: 更新文档"]), "zh");
   assert.equal(inferLanguage(["feat: ログイン追加", "fix: クラッシュ修正"]), "ja");
+  assert.equal(inferLanguage(["機能追加: ログイン画面の実装と不具合修正"]), "ja");
   assert.equal(inferLanguage(["feat: 로그인 추가", "fix: 충돌 수정"]), "ko");
   assert.equal(inferLanguage([]), "en");
 });

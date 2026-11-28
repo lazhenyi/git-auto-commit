@@ -114,12 +114,14 @@ if download "$base/SHA256SUMS" "$tmp/SHA256SUMS" 2>/dev/null; then
     elif command -v shasum >/dev/null 2>&1; then
       actual=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')
     else
-      actual=""
+      die "cannot verify $asset: install sha256sum or shasum"
     fi
-    if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
+    if [ "$actual" != "$expected" ]; then
       die "checksum mismatch for $asset"
     fi
   fi
+else
+  printf 'warning: SHA256SUMS is unavailable; installing without checksum verification\n' >&2
 fi
 
 if [ -z "$INSTALL_DIR" ]; then

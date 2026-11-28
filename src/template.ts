@@ -103,22 +103,30 @@ export function localDate(now = new Date()): string {
 export function renderTemplate(template: string, values: TemplateValues): Message {
   const data: TemplateValues = { ...values, body: values.body ?? "", date: values.date || localDate() };
 
-  const rendered = template.replace(PLACEHOLDER_PATTERN, (_match, key: string) => {
-    const value = data[key as keyof TemplateValues];
-    return value === undefined ? "" : value;
-  });
+  const rendered = template
+    .replace(/\r\n/g, "\n")
+    .trim()
+    .replace(PLACEHOLDER_PATTERN, (_match, key: string) => {
+      const value = data[key as keyof TemplateValues];
+      return value === undefined ? "" : value;
+    })
+    .trim();
 
   const lines = rendered
-    .replace(/\r\n/g, "\n")
     .split("\n")
     .map((line) => line.replace(/\s+$/, ""));
 
-  // `feat({scope})` should not become `feat()` when the scope is empty.
-  if (!data.scope && lines[0]) {
-    lines[0] = lines[0].replace(/\(\s*\)/g, "").replace(/\[\s*\]/g, "");
-  }
+  // `feat({scope})` should not become `feat()` when the scope is empty. Apply
+  // this to every line: trailers such as `Refs: [{scope}]` have the same issue.
+  const cleaned = (data.scope
+    ? lines
+    : lines.map((line) => line.replace(/\(\s*\)/g, "").replace(/\[\s*\]/g, ""))
+  ).map((line) => line.replace(/\s+$/, ""));
 
-  const [subject = "", ...rest] = lines;
+  // A first line that became empty during cleanup must not take the subject slot.
+  while (cleaned.length > 0 && cleaned[0] === "") cleaned.shift();
+
+  const [subject = "", ...rest] = cleaned;
   const bodyText = rest
     .join("\n")
     .replace(/^\n+/, "")

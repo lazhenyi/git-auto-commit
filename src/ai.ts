@@ -140,11 +140,14 @@ interface RequestBody {
   body: Record<string, unknown>;
 }
 
+type TokenParam = "max_tokens" | "max_completion_tokens";
+
 function buildRequest(
   settings: AiSettings,
   request: ChatRequest,
   jsonMode: boolean,
   includeTemperature: boolean,
+  tokenParam: TokenParam = "max_tokens",
 ): RequestBody {
   if (settings.provider === "anthropic") {
     return {
@@ -162,7 +165,7 @@ function buildRequest(
   const body: Record<string, unknown> = {
     model: settings.model,
     ...(includeTemperature ? { temperature: settings.temperature } : {}),
-    max_tokens: settings.maxTokens,
+    [tokenParam]: settings.maxTokens,
     stream: false,
     messages: [
       { role: "system", content: request.system },
@@ -178,9 +181,16 @@ async function postJson(
   request: ChatRequest,
   jsonMode: boolean,
   options: ChatOptions,
+  tokenParam: TokenParam,
 ): Promise<unknown> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const { url, body } = buildRequest(settings, request, jsonMode, settings.temperature >= 0);
+  const { url, body } = buildRequest(
+    settings,
+    request,
+    jsonMode,
+    settings.temperature >= 0,
+    tokenParam,
+  );
   const timeout = AbortSignal.timeout(settings.timeoutMs);
 
   options.debug?.(`POST ${url} (model=${settings.model}, json=${jsonMode})`);
@@ -236,10 +246,12 @@ export async function chat(settings: AiSettings, request: ChatRequest, options: 
   const sleepImpl = options.sleep ?? sleep;
   let jsonMode = request.json !== false;
   let droppedTemperature = false;
+  let tokenParam: TokenParam = "max_tokens";
+  let tokenParamSwitched = false;
 
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const payload = await postJson(settings, request, jsonMode, options);
+      const payload = await postJson(settings, request, jsonMode, options, tokenParam);
       const text =
         settings.provider === "anthropic" ? extractAnthropicText(payload) : extractOpenAiText(payload);
 
@@ -261,6 +273,20 @@ export async function chat(settings: AiSettings, request: ChatRequest, options: 
 
       if (error instanceof HttpError) {
         const detail = snippet(error.body);
+
+        // Reasoning models reject `max_tokens` and ask for the newer name.
+        if (
+          !tokenParamSwitched &&
+          settings.provider === "openai" &&
+          error.status === 400 &&
+          /max_tokens/i.test(error.body) &&
+          /max_completion_tokens/i.test(error.body)
+        ) {
+          tokenParam = "max_completion_tokens";
+          tokenParamSwitched = true;
+          options.debug?.("Provider asked for max_completion_tokens; retrying.");
+          continue;
+        }
 
         // Reasoning models often reject a custom temperature.
         if (!droppedTemperature && /temperature/i.test(error.body)) {
@@ -339,7 +365,7 @@ function retryAfterMsFromBody(body: string): number | undefined {
   return Number(match[1]) * 1000;
 }
 
-/** Cheap probe used by `gac doctor`: verifies URL shape without spending tokens. */
+/** Describes the resolved endpoint for `gac config` without spending tokens. */
 export function describeEndpoint(settings: AiSettings): string {
   return settings.provider === "anthropic"
     ? `${settings.baseUrl} (anthropic messages)`

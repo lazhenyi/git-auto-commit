@@ -51,11 +51,6 @@ function formatGitError(args: string[], result: GitResult): string {
   return `git ${args.join(" ")} failed (exit ${result.code})${detail ? `:\n${detail}` : ""}`;
 }
 
-export function isGitAvailable(): boolean {
-  const result = spawnSync("git", ["--version"], { encoding: "utf8" });
-  return !result.error && result.status === 0;
-}
-
 export function repoRoot(cwd?: string): string {
   const result = git(["rev-parse", "--show-toplevel"], { cwd, allowFailure: true });
   if (result.code !== 0) {
@@ -173,25 +168,41 @@ export interface NumstatEntry {
   from?: string;
 }
 
-/** `git diff [--cached] --numstat` parsed into per-file line counts. */
-export function parseNumstat(raw: string): NumstatEntry[] {
+/**
+ * Parses `git diff --numstat -z` output. Normal entries are
+ * `add\tdel\tpath\0`; renames are `add\tdel\t\0old\0new\0`, so the stats are
+ * attached to the new path and the old one is kept as `from`.
+ */
+export function parseNumstatZ(raw: string): NumstatEntry[] {
   const entries: NumstatEntry[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    const match = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line);
-    if (!match) continue;
-    const [, added, removed, rest] = match;
+  const tokens = raw.split("\0");
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    const firstTab = token.indexOf("\t");
+    const secondTab = firstTab < 0 ? -1 : token.indexOf("\t", firstTab + 1);
+    if (firstTab < 0 || secondTab < 0) continue;
+
+    const added = token.slice(0, firstTab);
+    const removed = token.slice(firstTab + 1, secondTab);
+    const path = token.slice(secondTab + 1);
     const insertions = added === "-" ? 0 : Number(added);
     const deletions = removed === "-" ? 0 : Number(removed);
-    // Renames are printed as `path/{old => new}` or `old => new` here.
-    const path = rest ?? "";
-    entries.push({
-      path,
-      insertions,
-      deletions,
-      binary: added === "-" && removed === "-",
-    });
+    const binary = added === "-" && removed === "-";
+
+    if (path === "") {
+      const from = tokens[i + 1];
+      const to = tokens[i + 2];
+      if (!from || !to) continue;
+      entries.push({ path: to, insertions, deletions, binary, from });
+      i += 2;
+      continue;
+    }
+
+    entries.push({ path, insertions, deletions, binary });
   }
+
   return entries;
 }
 
@@ -202,11 +213,12 @@ export function numstat(cwd: string, stagedOnly: boolean): NumstatEntry[] {
     "diff",
     ...diffBase(cwd, stagedOnly),
     "--numstat",
+    "-z",
     "--no-color",
     "--no-ext-diff",
   ];
   const result = git(args, { cwd, allowFailure: true });
-  return result.code === 0 ? parseNumstat(result.stdout) : [];
+  return result.code === 0 ? parseNumstatZ(result.stdout) : [];
 }
 
 const STATUS_BY_CODE: Record<string, ChangeStatus> = {
@@ -260,9 +272,14 @@ export function collectChanges(cwd: string, stagedOnly: boolean): FileChange[] {
 
   // `git diff HEAD` covers changes that `git status` may fold together; make sure
   // nothing from the numstat list is silently dropped.
+  const renamedFrom = new Set(
+    [...files.values()]
+      .filter((file) => file.status === "renamed")
+      .map((file) => file.from)
+      .filter((path): path is string => Boolean(path)),
+  );
   for (const stat of stats.values()) {
-    if (files.has(stat.path)) continue;
-    if (stats.size > 0 && stat.path.includes("=>")) continue;
+    if (files.has(stat.path) || renamedFrom.has(stat.path)) continue;
     files.set(stat.path, {
       path: stat.path,
       status: "modified",
@@ -341,14 +358,12 @@ export interface CommitOptions {
   /** Restrict the commit to these paths (uses a pathspec). */
   paths?: string[];
   noVerify?: boolean;
-  allowEmpty?: boolean;
 }
 
 export function commit(options: CommitOptions): string {
   const args = ["commit", "-m", options.message];
   if (options.body) args.push("-m", options.body);
   if (options.noVerify) args.push("--no-verify");
-  if (options.allowEmpty) args.push("--allow-empty");
   if (options.paths && options.paths.length > 0) args.push("--", ...options.paths);
 
   const result = git(args, { cwd: options.cwd, allowFailure: true });

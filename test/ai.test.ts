@@ -94,6 +94,39 @@ test("chat retries without temperature when the provider rejects it", async () =
   }
 });
 
+test("chat retries with max_completion_tokens when max_tokens is rejected", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const server = await startFakeServer((request) => {
+    requests.push(request.body);
+    if (request.body.max_tokens !== undefined) {
+      return {
+        status: 400,
+        raw: JSON.stringify({
+          error: {
+            message:
+              "Unsupported parameter: 'max_tokens' is not supported with this model. " +
+              "Use 'max_completion_tokens' instead.",
+          },
+        }),
+      };
+    }
+    return openAiReply("new-param");
+  });
+  try {
+    const response = await chat(
+      settings({ baseUrl: server.baseUrl }),
+      { system: "s", user: "u" },
+      { maxAttempts: 3 },
+    );
+    assert.equal(response.text, "new-param");
+    assert.equal(requests[0]?.max_tokens, 512);
+    assert.equal(requests[1]?.max_tokens, undefined);
+    assert.equal(requests[1]?.max_completion_tokens, 512);
+  } finally {
+    await server.close();
+  }
+});
+
 test("chat does not retry a bad API key and explains the fix", async () => {
   let calls = 0;
   const server = await startFakeServer(() => {

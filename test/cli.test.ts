@@ -1,8 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { parseArgs } from "../src/cli.ts";
+import { editMessage } from "../src/commit.ts";
 import { makeRepo, planReply, runCli, startFakeServer } from "./helpers.ts";
 
 const MODEL_FLAGS = ["--model", "fake-1", "--api-key", "test-key", "--lang", "en"];
@@ -143,10 +146,14 @@ test("--json keeps stdout machine-readable", async () => {
       plan: { type: string; subject: string }[];
       messages: { subject: string }[];
       skippedReason: string;
+      uncommitted: unknown[];
+      usage: unknown;
     };
     assert.equal(payload.skippedReason, "dry-run");
     assert.equal(payload.messages[0]?.subject, "feat: add x");
     assert.equal(payload.plan[0]?.type, "feat");
+    assert.deepEqual(payload.uncommitted, []);
+    assert.equal(payload.usage, null);
     assert.match(result.stderr, /Reading changes/);
   } finally {
     await server.close();
@@ -172,6 +179,7 @@ test("init writes a config file and config reports the resolved settings", async
   const resolved = JSON.parse(config.stdout) as Record<string, unknown>;
   assert.equal(resolved.apiKey, "abcd…ijkl");
   assert.equal(resolved.language, "en");
+  assert.equal(resolved.select, false);
   assert.match(String(resolved.endpoint), /chat\/completions/);
   assert.ok(Array.isArray(resolved.exclude));
 });
@@ -271,7 +279,10 @@ test("--fallback commits a heuristic message when the model keeps failing", asyn
   }
 });
 
-test("a failing pre-commit hook is reported, and --no-verify bypasses it", async () => {
+test(
+  "a failing pre-commit hook is reported, and --no-verify bypasses it",
+  { skip: process.platform === "win32" ? "needs a POSIX pre-commit hook" : false },
+  async () => {
   const server = await startFakeServer(() => planReply({ commits: [{ type: "feat", subject: "hook test" }] }));
   const repo = makeRepo();
   try {
@@ -728,7 +739,8 @@ test("hook install quotes template arguments and absolutises template files", as
     env,
   });
   assert.equal(file.status, 0, file.stderr);
-  assert.ok(readCommand().includes(`--template ${repo.path}/tpl.txt`), readCommand());
+  assert.ok(readCommand().includes(`--template ${join(repo.path, "tpl.txt")}`), readCommand());
+  assert.match(file.stderr, /repository-relative template/);
 });
 
 test("template precedence: flag > env > repo", async () => {
@@ -749,3 +761,172 @@ test("template precedence: flag > env > repo", async () => {
   assert.equal(fromFlag.status, 0, fromFlag.stderr);
   assert.equal((JSON.parse(fromFlag.stdout) as { template: string }).template, "[flag] {subject}");
 });
+
+test("boolean flags accept explicit inline values", () => {
+  assert.equal(parseArgs(["--split=false"]).flags.split, false);
+  assert.equal(parseArgs(["--split=yes"]).flags.split, true);
+  assert.equal(parseArgs(["--json=0"]).flags.json, false);
+  assert.throws(() => parseArgs(["--split=maybe"]), /expects true or false/);
+});
+
+test("config files reject values of the wrong type", async () => {
+  const repo = makeRepo();
+  writeFileSync(join(repo.path, ".gac.json"), JSON.stringify({ split: "yes" }), "utf8");
+  const boolean = await runCli(["config"], { cwd: repo.path });
+  assert.equal(boolean.status, 2);
+  assert.match(boolean.stderr, /Invalid "split".*true or false/);
+
+  writeFileSync(join(repo.path, ".gac.json"), JSON.stringify({ temperature: "0.5" }), "utf8");
+  const number = await runCli(["config"], { cwd: repo.path });
+  assert.equal(number.status, 2);
+  assert.match(number.stderr, /Invalid "temperature".*number/);
+});
+
+test("--json reports usage errors as a JSON object", async () => {
+  const repo = makeRepo();
+  const result = await runCli(["--json", "--nope"], { cwd: repo.path });
+  assert.equal(result.status, 2);
+  const payload = JSON.parse(result.stdout) as { error: { message: string; hint: string | null; code: number } };
+  assert.match(payload.error.message, /Unknown option/);
+  assert.equal(payload.error.code, 2);
+  assert.match(result.stderr, /Unknown option/);
+});
+
+test("--fallback commits without an API key", async () => {
+  const repo = makeRepo();
+  repo.write("offline.txt", "offline\n");
+  const result = await runCli(["--fallback", "--yes"], { cwd: repo.path });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(repo.commitCount(), 2);
+  assert.equal(repo.subjects().at(-1), "chore: update offline.txt");
+  assert.match(result.stderr, /Falling back/);
+});
+
+test("--no exits 1 when a commit is pending and 0 on a clean tree", async () => {
+  const repo = makeRepo();
+  repo.write("gate.txt", "x\n");
+  const blocked = await runCli(["--no"], { cwd: repo.path });
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stdout, /--no/);
+  assert.equal(repo.commitCount(), 1);
+
+  repo.git("clean", "-fd");
+  const clean = await runCli(["--no"], { cwd: repo.path });
+  assert.equal(clean.status, 0);
+  assert.match(clean.stdout, /Nothing to commit/);
+});
+
+test("--staged --select refuses to commit the work-tree version", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "feat", subject: "index only", files: ["f.txt"] }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("f.txt", "base\n");
+    repo.git("add", "f.txt");
+    repo.git("commit", "-qm", "add f");
+    repo.write("f.txt", "staged\n");
+    repo.git("add", "f.txt");
+    repo.write("f.txt", "worktree\n");
+    const before = repo.commitCount();
+
+    const result = await runCli(
+      ["--staged", "--select", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /unstaged edits/);
+    assert.equal(repo.commitCount(), before);
+    assert.equal(repo.git("show", ":f.txt"), "staged");
+    assert.equal(repo.status(), "MM f.txt");
+  } finally {
+    await server.close();
+  }
+});
+
+test("--select keeps both sides of a rename together", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "refactor", subject: "rename old", files: ["new.txt"] }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("old.txt", "a\nb\n");
+    repo.git("add", "old.txt");
+    repo.git("commit", "-qm", "add old");
+    repo.git("mv", "old.txt", "new.txt");
+
+    const result = await runCli(
+      ["--select", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(repo.status(), "");
+    assert.deepEqual(repo.filesIn("HEAD"), ["new.txt"]);
+    assert.ok(!repo.git("ls-tree", "--name-only", "HEAD").includes("old.txt"));
+  } finally {
+    await server.close();
+  }
+});
+
+test(
+  "editMessage keeps Markdown headings and treats an empty subject as a cancel",
+  { skip: process.platform === "win32" ? "needs a POSIX shell" : false },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "gac-editor-"));
+    const editor = join(dir, "editor.sh");
+    writeFileSync(
+      editor,
+      "#!/bin/sh\ncat > \"$1\" <<'EOF'\nfeat: edited\n\n# Heading\nbody\nEOF\n",
+      "utf8",
+    );
+    chmodSync(editor, 0o755);
+    const edited = editMessage({ subject: "old", body: "old" }, { EDITOR: editor, VISUAL: "" });
+    assert.equal(edited?.subject, "feat: edited");
+    assert.equal(edited?.body, "# Heading\nbody");
+
+    const cancel = join(dir, "cancel.sh");
+    writeFileSync(cancel, "#!/bin/sh\n: > \"$1\"\n", "utf8");
+    chmodSync(cancel, 0o755);
+    assert.equal(editMessage({ subject: "old" }, { EDITOR: cancel, VISUAL: "" }), undefined);
+  },
+);
+
+const hasScript = process.platform === "linux" && !spawnSync("script", ["--version"]).error;
+
+test(
+  "--json keeps stdout pure while prompting on a TTY",
+  { skip: hasScript ? false : "requires util-linux script on Linux" },
+  async () => {
+    const server = await startFakeServer(() =>
+      planReply({ commits: [{ type: "feat", subject: "pty prompt" }] }),
+    );
+    const repo = makeRepo();
+    const dir = mkdtempSync(join(tmpdir(), "gac-pty-"));
+    const out = join(dir, "stdout.json");
+    const err = join(dir, "stderr.log");
+    try {
+      repo.write("pty.txt", "x\n");
+      const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+      const cli = resolve(import.meta.dirname, "../src/cli.ts");
+      const command =
+        `${quote(process.execPath)} ${quote(cli)} --json --base-url ${quote(server.baseUrl)} ` +
+        `--model fake-1 --api-key k > ${quote(out)} 2> ${quote(err)}`;
+      const child = spawn("script", ["-qec", command, "/dev/null"], {
+        cwd: repo.path,
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+      child.stdin?.end("y\n");
+      const status = await new Promise<number>((done) =>
+        child.on("close", (code) => done(code ?? 1)),
+      );
+      const stdout = readFileSync(out, "utf8");
+      const stderr = readFileSync(err, "utf8");
+      assert.equal(status, 0, stderr);
+      const payload = JSON.parse(stdout) as { messages: { subject: string }[] };
+      assert.equal(payload.messages[0]?.subject, "feat: pty prompt");
+      assert.match(stderr, /Commit\?/);
+    } finally {
+      await server.close();
+    }
+  },
+);

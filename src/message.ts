@@ -68,6 +68,37 @@ const EMOJI: Record<string, string> = {
 const HEADER_PATTERN =
   /^(?<type>[A-Za-z]+)(?:\((?<scope>[^)]*)\))?(?<bang>!)?\s*:\s*(?<subject>.+)$/;
 
+/** Canonical type names plus the aliases models like to use. */
+const KNOWN_TYPE_NAMES: ReadonlySet<string> = new Set([
+  ...COMMIT_TYPES,
+  ...Object.keys(TYPE_ALIASES),
+]);
+
+interface ParsedHeader {
+  type: string;
+  scope?: string;
+  bang: boolean;
+  subject: string;
+}
+
+/**
+ * Parses a conventional header without guessing: only canonical, lower-case
+ * types are recognised, so a subject like "Fix login: handle 429" is kept.
+ */
+function parseHeader(text: string): ParsedHeader | undefined {
+  const match = HEADER_PATTERN.exec(firstLine(text));
+  const groups = match?.groups;
+  if (!groups?.type || !groups.subject) return undefined;
+  if (groups.type !== groups.type.toLowerCase()) return undefined;
+  if (!KNOWN_TYPE_NAMES.has(groups.type)) return undefined;
+  return {
+    type: groups.type,
+    ...(groups.scope ? { scope: groups.scope } : {}),
+    bang: groups.bang === "!",
+    subject: groups.subject,
+  };
+}
+
 export interface RawCommit {
   type?: string;
   scope?: string;
@@ -173,7 +204,11 @@ export function coerceRawCommits(raw: unknown): RawCommit[] {
 
 export function normalizeType(type: string | undefined): CommitType {
   if (!type) return "chore";
-  const key = type.trim().toLowerCase().replace(/[^a-z]/g, "");
+  const key = type
+    .trim()
+    .toLowerCase()
+    .replace(/\(.*$/, "")
+    .replace(/[^a-z]/g, "");
   return TYPE_ALIASES[key] ?? "chore";
 }
 
@@ -194,9 +229,11 @@ export function inferLanguage(recentSubjects: string[]): "en" | "zh" | "ja" | "k
   const cjk = (sample.match(/[\u4E00-\u9FFF]/g) ?? []).length;
   const kana = (sample.match(/[\u3040-\u30FF]/g) ?? []).length;
   const hangul = (sample.match(/[\uAC00-\uD7AF]/g) ?? []).length;
-  if (kana > cjk && kana > 2) return "ja";
-  if (hangul > cjk && hangul > 2) return "ko";
-  if (cjk >= 3) return "zh";
+  // Kana and Hangul are script-exclusive; checking them first also catches
+  // Japanese subjects that are mostly kanji.
+  if (kana > 0) return "ja";
+  if (hangul > 0) return "ko";
+  if (cjk > 0) return "zh";
   return "en";
 }
 
@@ -313,6 +350,22 @@ export function normalizeCommit(raw: RawCommit, options: NormalizeOptions): Comm
   let subject = raw.subject ?? "";
   let body = raw.body;
   let breaking = raw.breaking === true;
+
+  // Models sometimes put `type(scope)` in `type`, or the whole header in
+  // `subject`; recover it instead of rendering `feat: feat(api): ...`.
+  const typeParts = /^([A-Za-z]+)\s*\(([^)]*)\)/.exec(type ?? "");
+  if (typeParts?.[1]) {
+    type = typeParts[1];
+    scope ??= typeParts[2];
+  }
+
+  const subjectHeader = parseHeader(subject);
+  if (subjectHeader) {
+    type ??= subjectHeader.type;
+    scope ??= subjectHeader.scope;
+    breaking ||= subjectHeader.bang;
+    subject = subjectHeader.subject;
+  }
 
   if (raw.message) {
     const header = firstLine(raw.message);
@@ -473,7 +526,9 @@ export function validateMessage(
   if (!subject) problems.push("the subject is empty");
   if (subject.length > 72) problems.push(`the subject is ${subject.length} chars (max 72)`);
 
-  const header = /^[a-z]+(?:\([^)]*\))?!?:\s*(.*)$/.exec(subject);
+  const header = /^[a-z]+(?:\([^)]*\))?!?:\s*(.*)$/.exec(
+    subject.replace(/^\p{Emoji}\uFE0F?\s+/u, ""),
+  );
   const description = header?.[1]?.trim();
   if (description !== undefined) {
     if (!description) problems.push("the subject has no description after the colon");

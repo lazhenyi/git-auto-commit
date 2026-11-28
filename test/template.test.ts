@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { localDate, readTemplateFile, renderTemplate, resolveTemplatePath, validateTemplate } from "../src/template.ts";
 import { formatMessage, validateMessage } from "../src/message.ts";
 import type { CommitPlanItem } from "../src/types.ts";
@@ -40,6 +40,32 @@ test("empty scopes leave no empty brackets behind", () => {
 
   const brackets = renderTemplate("{type}[{scope}] {subject}", { ...base, scope: "" });
   assert.equal(brackets.subject, "feat add login");
+});
+
+test("empty scopes are cleaned on every line", () => {
+  const message = renderTemplate("{header}\n\nRefs: [{scope}]\nCo-authored-by: {scopeParens}", {
+    ...base,
+    scope: "",
+    scopeParens: "",
+    header: "feat: add login",
+  });
+  assert.equal(message.body, "Refs:\nCo-authored-by:");
+});
+
+test("a template with leading blank lines still renders a subject", () => {
+  const message = renderTemplate("\n\n{header}\n\nbody", base);
+  assert.equal(message.subject, "feat(api): add login");
+  assert.equal(message.body, "body");
+});
+
+test("a leading empty placeholder does not consume the subject line", () => {
+  const message = renderTemplate("{body}\n{header}", { ...base, body: "" });
+  assert.equal(message.subject, "feat(api): add login");
+});
+
+test("a first line emptied by scope cleanup does not become the subject", () => {
+  const message = renderTemplate("({scope})\n{header}", { ...base, scope: "", scopeParens: "" });
+  assert.equal(message.subject, "feat(api): add login");
 });
 
 test("the scopeParens helper renders once and stays empty without a scope", () => {
@@ -118,7 +144,7 @@ test("template files are read relative to the repository root", () => {
   const loaded = readTemplateFile("commit-template.txt", root);
   assert.equal(loaded.text, "{type}: {subject}");
   assert.equal(loaded.file, join(root, "commit-template.txt"));
-  assert.equal(resolveTemplatePath("~/x.txt", root, { HOME: "/home/ada" }), "/home/ada/x.txt");
+  assert.equal(resolveTemplatePath("~/x.txt", root, { HOME: "/home/ada" }), resolve("/home/ada", "x.txt"));
   assert.throws(() => readTemplateFile("missing.txt", root), /Could not read commit template/);
 });
 

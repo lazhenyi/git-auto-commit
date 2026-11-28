@@ -12,8 +12,6 @@ export interface PromptContext {
   instructions?: string;
   /** Custom commit template; the model only fills in its placeholders. */
   template?: string;
-  /** Total changed files, when the bundle was truncated. */
-  totalFiles?: number;
 }
 
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -94,7 +92,16 @@ export function systemPrompt(context: PromptContext): string {
 /** Keeps the file list readable even for huge change sets. */
 const MAX_LISTED_FILES = 300;
 
-function formatFileList(bundle: DiffBundle, totalFiles?: number): string {
+/** A code fence longer than any backtick run in the content, so it cannot break out. */
+function fenceFor(text: string): string {
+  const longest = (text.match(/`+/g) ?? []).reduce(
+    (max, run) => Math.max(max, run.length),
+    0,
+  );
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
+function formatFileList(bundle: DiffBundle, select: boolean): string {
   const lines = bundle.files.slice(0, MAX_LISTED_FILES).map((file) => {
     const counts = file.binary
       ? "bin"
@@ -105,13 +112,13 @@ function formatFileList(bundle: DiffBundle, totalFiles?: number): string {
   });
 
   if (bundle.files.length > MAX_LISTED_FILES) {
-    lines.push(`- ... and ${bundle.files.length - MAX_LISTED_FILES} more files (all will be committed)`);
+    const notice = select
+      ? "not listed, and cannot be selected"
+      : "all will be committed";
+    lines.push(`- ... and ${bundle.files.length - MAX_LISTED_FILES} more files (${notice})`);
   }
 
-  const header = totalFiles && totalFiles > bundle.files.length
-    ? `Changed files (${bundle.files.length} of ${totalFiles}):`
-    : `Changed files (${bundle.files.length}):`;
-  return [header, ...lines].join("\n");
+  return [`Changed files (${bundle.files.length}):`, ...lines].join("\n");
 }
 
 export function userPrompt(context: PromptContext): string {
@@ -124,7 +131,7 @@ export function userPrompt(context: PromptContext): string {
     );
   }
 
-  sections.push(formatFileList(context.bundle, context.totalFiles));
+  sections.push(formatFileList(context.bundle, context.select));
 
   if (context.bundle.truncated && context.bundle.truncatedFiles.length > 0) {
     sections.push(
@@ -133,19 +140,22 @@ export function userPrompt(context: PromptContext): string {
   }
 
   if (context.template) {
+    const template =
+      context.template.length > 4000 ? `${context.template.slice(0, 4000)}\n…` : context.template;
+    const fence = fenceFor(template);
     sections.push(
       [
         "Commit template (static text is added by gac; fill the placeholders only):",
-        "```",
-        context.template.length > 4000 ? `${context.template.slice(0, 4000)}\n…` : context.template,
-        "```",
+        fence,
+        template,
+        fence,
       ].join("\n"),
     );
   }
 
-  sections.push(
-    ["Unified diff:", "```diff", context.bundle.text || "(no textual diff available)", "```"].join("\n"),
-  );
+  const diff = context.bundle.text || "(no textual diff available)";
+  const diffFence = fenceFor(diff);
+  sections.push(["Unified diff:", `${diffFence}diff`, diff, diffFence].join("\n"));
 
   return sections.join("\n\n");
 }

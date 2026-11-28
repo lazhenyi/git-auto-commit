@@ -30,8 +30,6 @@ export interface FileChange {
 export interface DiffSegment {
   path: string;
   text: string;
-  /** True when this segment was synthesized from an untracked file. */
-  untracked?: boolean;
 }
 
 export interface DiffBundle {
@@ -63,14 +61,6 @@ export interface Message {
   /** Everything after the blank line, if any. */
   body?: string;
 }
-
-export interface RepoInfo {
-  root: string;
-  branch: string;
-  recentSubjects: string[];
-}
-
-export type ConfigSource = "default" | "user" | "repo" | "env" | "flag";
 
 export interface AiSettings {
   provider: Provider;
@@ -107,6 +97,8 @@ export interface Settings {
   /** Only commit what is already in the index. */
   stagedOnly: boolean;
   yes: boolean;
+  /** `--no`: never prompt and abort when there is something to commit. */
+  neverPrompt: boolean;
   dryRun: boolean;
   push: boolean;
   json: boolean;
@@ -115,9 +107,6 @@ export interface Settings {
   forceType?: string;
   /** Force a conventional-commit scope for every commit. */
   forceScope?: string;
-  /** Print the resolved config with secrets masked. */
-  showConfig?: boolean;
-  configPath?: string;
 }
 
 export interface ConfigFile {
@@ -148,12 +137,13 @@ export interface ConfigFile {
 
 export interface CliFlags extends Partial<ConfigFile> {
   yes?: boolean;
+  /** `--no`: never prompt, abort instead (exit code 1 when a commit was pending). */
+  no?: boolean;
   dryRun?: boolean;
   json?: boolean;
   debug?: boolean;
   forceType?: string;
   forceScope?: string;
-  showConfig?: boolean;
   configPath?: string;
   help?: boolean;
   version?: boolean;
@@ -161,7 +151,4 @@ export interface CliFlags extends Partial<ConfigFile> {
   agent?: string;
   hookScope?: "user" | "project";
   strict?: boolean;
-  command?: string;
-  subcommand?: string;
-  positionals?: string[];
 }
