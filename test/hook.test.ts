@@ -32,6 +32,10 @@ test("commit flags are serialized for the generated hook command", () => {
   assert.equal(shellQuote("/home/me/bin/gac"), "/home/me/bin/gac");
   assert.equal(shellQuote("/home/me/my bin/gac"), '"/home/me/my bin/gac"');
   assert.equal(shellQuote('C:\\Program Files\\gac.exe', "win32"), '"C:\\Program Files\\gac.exe"');
+  assert.equal(
+    shellQuote("C:\\Users\\RUNNER~1\\gac.exe", "win32"),
+    "C:\\Users\\RUNNER~1\\gac.exe",
+  );
   assert.equal(shellQuote('a"b', "win32"), '"a""b"');
   assert.equal(shellQuote('a"b', "linux"), '"a\\"b"');
   assert.equal(shellQuote("a\\b", "linux"), '"a\\\\b"');

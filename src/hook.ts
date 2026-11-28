@@ -361,7 +361,7 @@ export function shellQuote(
 ): string {
   const safe =
     platform === "win32"
-      ? /^[A-Za-z0-9_@%+=:,./\\-]+$/
+      ? /^[A-Za-z0-9_@%+=:,./\\~-]+$/
       : /^[A-Za-z0-9_@%+=:,./-]+$/;
   if (safe.test(value)) return value;
   if (platform === "win32") return `"${value.replace(/"/g, '""')}"`;

@@ -313,7 +313,19 @@ async function hookCommand(positionals: string[], flags: CliFlags): Promise<numb
 
   const scope = flags.hookScope ?? "user";
   const agents = agentsFrom(flags.agent);
-  const root = scope === "project" ? repoRoot(process.cwd()) : process.cwd();
+  // User-scope installs still resolve relative template paths against the
+  // repository root, so a subdirectory install means the same thing here and
+  // at commit time. Outside a repository, fall back to the current directory.
+  let root = process.cwd();
+  if (scope === "project") {
+    root = repoRoot(process.cwd());
+  } else {
+    try {
+      root = repoRoot(process.cwd());
+    } catch {
+      root = process.cwd();
+    }
+  }
 
   if (sub === "install") {
     const results = installHooks({ agents, scope, root, flags });
