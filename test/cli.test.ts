@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "../src/cli.ts";
 import { editMessage } from "../src/commit.ts";
+import { repoRoot } from "../src/git.ts";
 import { makeRepo, planReply, runCli, startFakeServer } from "./helpers.ts";
 
 const MODEL_FLAGS = ["--model", "fake-1", "--api-key", "test-key", "--lang", "en"];
@@ -702,7 +703,7 @@ test("config reports the resolved template and rejects a missing template file",
   assert.equal(config.status, 0, config.stderr);
   const resolved = JSON.parse(config.stdout) as { template: string; templateFile: string };
   assert.equal(resolved.template, "{header}");
-  assert.equal(resolved.templateFile, join(repo.path, "tpl.txt"));
+  assert.equal(resolved.templateFile, join(repoRoot(repo.path), "tpl.txt"));
 
   writeFileSync(join(repo.path, ".gac.json"), JSON.stringify({ templateFile: "missing.txt" }), "utf8");
   const missing = await runCli(["config"], { cwd: repo.path });
@@ -739,7 +740,7 @@ test("hook install quotes template arguments and absolutises template files", as
     env,
   });
   assert.equal(file.status, 0, file.stderr);
-  assert.ok(readCommand().includes(`--template ${join(repo.path, "tpl.txt")}`), readCommand());
+  assert.ok(readCommand().includes(`--template ${join(repoRoot(repo.path), "tpl.txt")}`), readCommand());
   assert.match(file.stderr, /repository-relative template/);
 });
 
