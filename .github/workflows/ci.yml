@@ -36,6 +36,19 @@ jobs:
       - run: npm ci
       - if: runner.os != 'Windows'
         run: sh -n install.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        name: Parse install.ps1
+        run: |
+          $errors = $null
+          $tokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'install.ps1'), [ref]$tokens, [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error "$($_.Extent.StartLineNumber): $($_.Message)" }
+            exit 1
+          }
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
