@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "../src/cli.ts";
 import { editMessage } from "../src/commit.ts";
 import { repoRoot } from "../src/git.ts";
-import { makeRepo, planReply, runCli, startFakeServer } from "./helpers.ts";
+import { makeRepo, openAiReply, planReply, runCli, startFakeServer } from "./helpers.ts";
 
 const MODEL_FLAGS = ["--model", "fake-1", "--api-key", "test-key", "--lang", "en"];
 
@@ -931,3 +931,168 @@ test(
     }
   },
 );
+
+test("refuses to commit during a merge, and --force goes ahead", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "feat", subject: "merge work" }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("a.txt", "content\n");
+    writeFileSync(join(repo.path, ".git", "MERGE_HEAD"), `${repo.git("rev-parse", "HEAD")}\n`);
+
+    const blocked = await runCli(["--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS], {
+      cwd: repo.path,
+    });
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /merge in progress/);
+    assert.match(blocked.stderr, /--force/);
+    // The guard runs before the model, so nothing was spent.
+    assert.equal(server.requests.length, 0);
+
+    const forced = await runCli(
+      ["--yes", "--dry-run", "--force", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(forced.status, 0, forced.stderr);
+    assert.equal(server.requests.length, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("no textual diff is produced for a metadata-only change", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "chore", subject: "update script mode" }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("run.sh", "#!/bin/sh\necho hi\n");
+    repo.git("add", "-A");
+    repo.git("commit", "-m", "chore: add script");
+    repo.git("update-index", "--chmod=+x", "run.sh");
+
+    const result = await runCli(["--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS], {
+      cwd: repo.path,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const prompt = String((server.requests[0]?.body.messages as { content: string }[])[1]?.content);
+    assert.match(prompt, /run\.sh/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("asks the model again when the first answer cannot be used", async () => {
+  const server = await startFakeServer((_request, index) =>
+    index === 0
+      ? openAiReply("Sure! I would call this a feat commit.")
+      : planReply({ commits: [{ type: "fix", subject: "handle the retry" }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("a.txt", "content\n");
+    const result = await runCli(["--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS], {
+      cwd: repo.path,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(server.requests.length, 2);
+    const repairPrompt = String((server.requests[1]?.body.messages as { content: string }[])[1]?.content);
+    assert.match(repairPrompt, /previous answer was rejected/);
+    assert.equal(repo.subjects().at(-1), "fix: handle the retry");
+  } finally {
+    await server.close();
+  }
+});
+
+test("--amend rewrites the previous commit instead of adding one", async () => {
+  const server = await startFakeServer(() =>
+    planReply({
+      commits: [{ type: "chore", subject: "project seed", body: "Now with the extra file." }],
+    }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("extra.txt", "more\n");
+    const before = repo.commitCount();
+
+    const result = await runCli(
+      ["--yes", "--amend", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(repo.commitCount(), before);
+    assert.equal(repo.subjects().at(-1), "chore: project seed");
+    assert.equal(repo.git("log", "-1", "--pretty=%b"), "Now with the extra file.");
+    assert.equal(repo.status(), "");
+
+    const prompt = String((server.requests[0]?.body.messages as { content: string }[])[1]?.content);
+    assert.match(prompt, /Previous commit message/);
+    assert.match(prompt, /initial commit/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("--select --hunks commits only the chosen hunk", async () => {
+  const server = await startFakeServer(() =>
+    planReply({
+      commits: [
+        {
+          type: "feat",
+          subject: "change the first line",
+          files: ["app.ts"],
+          hunks: [{ path: "app.ts", hunks: [1] }],
+        },
+      ],
+    }),
+  );
+  const repo = makeRepo();
+  try {
+    const lines = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
+    repo.write("app.ts", `${lines.join("\n")}\n`);
+    repo.git("add", "-A");
+    repo.git("commit", "-m", "chore: add app");
+
+    lines[0] = "changed top";
+    lines[24] = "changed bottom";
+    repo.write("app.ts", `${lines.join("\n")}\n`);
+
+    const result = await runCli(
+      ["--yes", "--select", "--hunks", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(result.status, 0, result.stderr);
+
+    const committed = repo.git("show", "HEAD:app.ts");
+    assert.match(committed, /changed top/);
+    assert.match(committed, /line 25/);
+    // The second hunk stays in the work tree, uncommitted and unstaged.
+    const remaining = repo.git("diff");
+    assert.match(remaining, /changed bottom/);
+    assert.ok(!remaining.includes("changed top"));
+    assert.equal(repo.git("diff", "--cached"), "");
+  } finally {
+    await server.close();
+  }
+});
+
+test("--select --hunks refuses to run with a non-empty index", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "feat", subject: "never used", files: ["app.ts"] }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("app.ts", "hello\n");
+    repo.git("add", "app.ts");
+    const result = await runCli(
+      ["--yes", "--select", "--hunks", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /empty index/);
+    assert.equal(server.requests.length, 0);
+  } finally {
+    await server.close();
+  }
+});

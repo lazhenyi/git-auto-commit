@@ -8,6 +8,10 @@ export interface PromptContext {
   split: boolean;
   /** The model may leave files uncommitted. */
   select: boolean;
+  /** Hunk-level selection is enabled, so the model may answer with `hunks`. */
+  hunks?: boolean;
+  /** Existing message of the commit being amended. */
+  previousMessage?: string;
   typeStyle: "conventional" | "plain";
   instructions?: string;
   /** Custom commit template; the model only fills in its placeholders. */
@@ -33,9 +37,11 @@ export function systemPrompt(context: PromptContext): string {
       ? "Write a plain imperative subject line, WITHOUT a Conventional Commits type prefix."
       : "Use Conventional Commits: type(scope): subject.";
 
-  const outputShape = context.split
-    ? `{"commits":[{"type":"feat","scope":"api","subject":"...","body":"...","breaking":false,"files":["src/a.ts"]}]}`
-    : `{"commits":[{"type":"feat","scope":"api","subject":"...","body":"...","breaking":false}]}`;
+  const outputShape = context.hunks
+    ? `{"commits":[{"type":"feat","scope":"api","subject":"...","body":"...","breaking":false,"files":["src/a.ts"],"hunks":[{"path":"src/a.ts","hunks":[1,3]}]}]}`
+    : context.split
+      ? `{"commits":[{"type":"feat","scope":"api","subject":"...","body":"...","breaking":false,"files":["src/a.ts"]}]}`
+      : `{"commits":[{"type":"feat","scope":"api","subject":"...","body":"...","breaking":false}]}`;
 
   const rules = [
     "You are a senior software engineer writing git commit messages from a diff.",
@@ -71,6 +77,20 @@ export function systemPrompt(context: PromptContext): string {
     );
   } else {
     rules.push("Produce exactly one commit that covers the whole change.");
+  }
+
+  if (context.hunks) {
+    rules.push(
+      "Every hunk in the diff is labelled `[hunk N]` inside its file. When one file contains two unrelated changes, list only the hunks that belong to this commit in `hunks`, and the omitted hunks stay uncommitted.",
+      "A file listed in `files` with no `hunks` entry is committed whole. Prefer whole files unless the file really mixes concerns.",
+      "Hunk numbers are per file and 1-based; never invent a number that does not appear in the diff.",
+    );
+  }
+
+  if (context.previousMessage) {
+    rules.push(
+      "You are amending an existing commit. Keep what still applies from its message, fold in the new change, and do not mention the amendment itself.",
+    );
   }
 
   if (context.instructions) {
@@ -125,6 +145,13 @@ export function userPrompt(context: PromptContext): string {
   const sections: string[] = [];
 
   sections.push(`Branch: ${context.branch}`);
+
+  if (context.previousMessage) {
+    sections.push(
+      ["Previous commit message (rewrite it with the new change merged in):", context.previousMessage].join("\n"),
+    );
+  }
+
   if (context.recentSubjects.length > 0) {
     sections.push(
       ["Recent commit subjects (match this style, do not copy):", ...context.recentSubjects.slice(0, 10).map((subject) => `- ${subject}`)].join("\n"),
@@ -155,7 +182,10 @@ export function userPrompt(context: PromptContext): string {
 
   const diff = context.bundle.text || "(no textual diff available)";
   const diffFence = fenceFor(diff);
-  sections.push(["Unified diff:", `${diffFence}diff`, diff, diffFence].join("\n"));
+  const diffTitle = context.hunks
+    ? "Unified diff (every hunk is labelled with [hunk N]):"
+    : "Unified diff:";
+  sections.push([diffTitle, `${diffFence}diff`, diff, diffFence].join("\n"));
 
   return sections.join("\n\n");
 }

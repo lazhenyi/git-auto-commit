@@ -1,6 +1,7 @@
 import { lstat, readFile, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { collectChanges, diffText } from "./git.ts";
+import { annotateFileDiff, collectHunks, parseFileDiff } from "./hunks.ts";
 import type { DiffBundle, DiffSegment, FileChange } from "./types.ts";
 
 /** Files whose diff body is rarely useful for writing a commit message. */
@@ -28,8 +29,8 @@ export const DEFAULT_EXCLUDE = [
 
 /** Per-untracked-file cap, so one generated file cannot eat the whole budget. */
 const UNTRACKED_FILE_LIMIT = 12_000;
-/** Minimum slice worth including when a diff segment has to be cut. */
-const MIN_PARTIAL_SEGMENT = 600;
+/** Below this a slice carries no information, so the file is listed without it. */
+const MIN_USEFUL_SLICE = 200;
 
 /** Converts a glob to a RegExp. Supports `*`, `**`, `?` and `{a,b}`. */
 export function globToRegExp(pattern: string): RegExp {
@@ -208,54 +209,80 @@ export interface TruncateResult {
 }
 
 /**
- * Concatenates diff segments until `budget` characters are used.
- * Whole segments are preferred; a segment is cut only when at least
- * `MIN_PARTIAL_SEGMENT` characters still fit. Everything else is reported.
+ * Shares `budget` between segments instead of spending it in path order.
+ *
+ * Every file gets an equal share first (never more than it needs), then the
+ * leftovers of the small files are handed back to the ones that were cut. A
+ * single huge generated file can therefore no longer starve every file after
+ * it, which used to be the common failure mode on large repositories.
  */
 export function truncateSegments(segments: DiffSegment[], options: TruncateOptions): TruncateResult {
-  const pieces: string[] = [];
-  const truncatedFiles: string[] = [];
+  const budget = Math.max(0, options.budget);
   const rawChars = segments.reduce((sum, segment) => sum + segment.text.length + 1, 0);
-  let used = 0;
-  let truncated = false;
 
-  for (let index = 0; index < segments.length; index += 1) {
-    const segment = segments[index];
-    if (!segment) continue;
-    const remaining = options.budget - used;
-    const cost = segment.text.length + 1;
-
-    if (cost <= remaining) {
-      pieces.push(segment.text);
-      used += cost;
-      continue;
-    }
-
-    if (remaining >= MIN_PARTIAL_SEGMENT) {
-      const cut = segment.text.slice(0, remaining - 120);
-      pieces.push(`${cut}\n... [diff for ${segment.path} truncated at ${formatBytes(remaining)}]`);
-      truncated = true;
-      truncatedFiles.push(segment.path);
-      used = options.budget;
-      // Later files cannot fit either, but they still need to be reported.
-      truncatedFiles.push(...segments.slice(index + 1).map((rest) => rest.path));
-      break;
-    }
-
-    truncated = true;
-    truncatedFiles.push(segment.path);
-    truncatedFiles.push(...segments.slice(index + 1).map((rest) => rest.path));
-    break;
+  if (rawChars <= budget) {
+    return {
+      text: segments.map((segment) => segment.text).join("\n"),
+      rawChars,
+      truncated: false,
+      truncatedFiles: [],
+    };
   }
 
-  if (truncated) {
+  const sizes = segments.map((segment) => segment.text.length);
+  const fair = perFileShare(sizes, budget);
+  const allowances = sizes.map((size) => Math.min(size, fair));
+  let left = budget - allowances.reduce((sum, allowance) => sum + allowance, 0);
+
+  // Hand what the short files did not use back to the ones that were cut.
+  for (let index = 0; index < sizes.length && left > 0; index += 1) {
+    const size = sizes[index] as number;
+    const current = allowances[index] as number;
+    if (current >= size) continue;
+    const extra = Math.min(size - current, left);
+    allowances[index] = current + extra;
+    left -= extra;
+  }
+
+  const pieces: string[] = [];
+  const truncatedFiles: string[] = [];
+
+  segments.forEach((segment, index) => {
+    const size = sizes[index] as number;
+    const allowance = allowances[index] as number;
+    if (allowance >= size) {
+      pieces.push(segment.text);
+      return;
+    }
+    if (allowance < MIN_USEFUL_SLICE) {
+      // Not enough room for a useful slice: name the file without its body.
+      truncatedFiles.push(segment.path);
+      return;
+    }
+    const cut = segment.text.slice(0, Math.max(0, allowance - 120));
+    pieces.push(`${cut}\n... [diff for ${segment.path} truncated, ${formatBytes(allowance)} kept]`);
+    truncatedFiles.push(segment.path);
+  });
+
+  if (truncatedFiles.length > 0) {
     pieces.push(
       "\n[NOTE] The diff above was shortened to fit the token budget. " +
         "Only mention files you have evidence for; never invent changes.",
     );
   }
 
-  return { text: pieces.join("\n"), rawChars, truncated, truncatedFiles };
+  return {
+    text: pieces.join("\n"),
+    rawChars,
+    truncated: truncatedFiles.length > 0,
+    truncatedFiles,
+  };
+}
+
+/** Equal share of the budget per file, capped so the total never exceeds it. */
+function perFileShare(sizes: number[], budget: number): number {
+  if (sizes.length === 0) return budget;
+  return Math.max(0, Math.floor(budget / sizes.length));
 }
 
 export interface CollectDiffOptions {
@@ -264,6 +291,8 @@ export interface CollectDiffOptions {
   budget: number;
   exclude?: string[];
   files?: FileChange[];
+  /** Annotate every hunk with an index and expose them for hunk-level selection. */
+  hunks?: boolean;
 }
 
 /** Gathers everything the model needs to see about the pending changes. */
@@ -281,20 +310,48 @@ export async function collectDiff(options: CollectDiffOptions): Promise<DiffBund
   );
 
   const untracked = files.filter((file) => file.status === "untracked" && !file.excluded);
+  const synthesized: DiffSegment[] = [];
   for (const file of untracked) {
     const segment = await synthesizeUntrackedSegment(options.root, file);
-    if (segment) segments.push(segment);
+    if (segment) synthesized.push(segment);
   }
 
+  const allSegments = [...segments, ...synthesized];
+
+  // A mode-only or attribute-only change has no text in `git diff`; say so
+  // instead of leaving the model to guess from a file name alone.
+  const covered = new Set(allSegments.map((segment) => segment.path));
+  for (const file of files) {
+    if (file.excluded || file.binary || covered.has(file.path)) continue;
+    if (file.status === "untracked" || file.status === "ignored") continue;
+    allSegments.push({
+      path: file.path,
+      text: `diff --git a/${file.path} b/${file.path}\n[metadata-only change: file mode or attributes, no line changes]`,
+    });
+  }
+
+  // Hunk labels are added before truncation so the indices the model sees stay
+  // stable even when the budget cuts a file short.
+  const parsed = options.hunks ? allSegments.map((segment) => parseFileDiff(segment)) : undefined;
+  const promptSegments = parsed
+    ? allSegments.map((segment, index) => {
+        const file = parsed[index];
+        return file ? { path: segment.path, text: annotateFileDiff(file) } : segment;
+      })
+    : allSegments;
+
+  const rawChars = allSegments.reduce((sum, segment) => sum + segment.text.length + 1, 0);
   const excludedFiles = files.filter((file) => file.excluded).map((file) => file.path);
-  const result = truncateSegments(segments, { budget: options.budget });
+  const result = truncateSegments(promptSegments, { budget: options.budget });
 
   return {
     files,
     text: result.text,
-    rawChars: result.rawChars,
+    rawChars,
     truncated: result.truncated,
     truncatedFiles: result.truncatedFiles,
     excludedFiles,
+    ...(options.hunks ? { hunks: collectHunks(allSegments) } : {}),
+    segments: allSegments,
   };
 }

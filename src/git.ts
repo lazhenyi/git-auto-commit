@@ -1,4 +1,6 @@
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { GacError } from "./errors.ts";
 import type { ChangeStatus, FileChange } from "./types.ts";
 
@@ -358,11 +360,14 @@ export interface CommitOptions {
   /** Restrict the commit to these paths (uses a pathspec). */
   paths?: string[];
   noVerify?: boolean;
+  /** Rewrite the current HEAD instead of adding a commit. */
+  amend?: boolean;
 }
 
 export function commit(options: CommitOptions): string {
   const args = ["commit", "-m", options.message];
   if (options.body) args.push("-m", options.body);
+  if (options.amend) args.push("--amend");
   if (options.noVerify) args.push("--no-verify");
   if (options.paths && options.paths.length > 0) args.push("--", ...options.paths);
 
@@ -399,4 +404,89 @@ export function setAlias(name: string, command: string): void {
 
 export function unsetAlias(name: string): void {
   git(["config", "--global", "--unset", "alias." + name], { allowFailure: true });
+}
+
+/** Absolute path of the repository's git directory (works in worktrees too). */
+export function absoluteGitDir(cwd: string): string | undefined {
+  const result = git(["rev-parse", "--absolute-git-dir"], { cwd, allowFailure: true });
+  if (result.code !== 0) return undefined;
+  const value = result.stdout.trim();
+  if (!value) return undefined;
+  return isAbsolute(value) ? value : resolve(cwd, value);
+}
+
+/** Git operations during which an automatic commit would be wrong. */
+export function busyReason(gitDir: string): string | undefined {
+  const markers: [string, string][] = [
+    ["MERGE_HEAD", "merge in progress"],
+    ["CHERRY_PICK_HEAD", "cherry-pick in progress"],
+    ["REVERT_HEAD", "revert in progress"],
+    ["BISECT_LOG", "bisect in progress"],
+    ["rebase-merge", "rebase in progress"],
+    ["rebase-apply", "rebase in progress"],
+  ];
+  for (const [marker, reason] of markers) {
+    if (existsSync(join(gitDir, marker))) return reason;
+  }
+  return undefined;
+}
+
+/** Human description of a sequencing git operation, if one is running. */
+export function busyOperation(cwd: string): string | undefined {
+  const gitDir = absoluteGitDir(cwd);
+  return gitDir ? busyReason(gitDir) : undefined;
+}
+
+/** Path of the pre-commit hook, honouring `core.hooksPath`. */
+export function preCommitHookPath(cwd: string): string | undefined {
+  const gitDir = absoluteGitDir(cwd);
+  if (!gitDir) return undefined;
+  const configured = gitConfigValue(cwd, "core.hooksPath")?.trim();
+  const base = configured
+    ? isAbsolute(configured)
+      ? configured
+      : resolve(cwd, configured)
+    : join(gitDir, "hooks");
+  const file = join(base, "pre-commit");
+  return existsSync(file) ? file : undefined;
+}
+
+/** Full message of HEAD, used to rewrite it with `--amend`. */
+export function lastCommitMessage(cwd: string): string | undefined {
+  const result = git(["log", "-1", "--pretty=format:%B"], { cwd, allowFailure: true });
+  if (result.code !== 0) return undefined;
+  const message = result.stdout.trim();
+  return message || undefined;
+}
+
+/** True when HEAD is contained in a remote-tracking branch. */
+export function isHeadPushed(cwd: string): boolean {
+  const result = git(["branch", "-r", "--contains", "HEAD"], { cwd, allowFailure: true });
+  return result.code === 0 && result.stdout.trim().length > 0;
+}
+
+/** Applies a hand-built patch to the index only; the work tree is untouched. */
+export function applyPatchToIndex(cwd: string, patch: string): void {
+  const result = git(["apply", "--cached", "--whitespace=nowarn", "-"], {
+    cwd,
+    input: patch,
+    allowFailure: true,
+  });
+  if (result.code !== 0) {
+    const detail = (result.stderr || result.stdout).trim();
+    throw new GacError(`Could not stage the selected hunks${detail ? `:\n${detail}` : "."}`, {
+      hint: "Run `git reset` to clear the index and retry, or drop --hunks to commit whole files.",
+    });
+  }
+}
+
+/** True when the index contains anything at all (works before the first commit). */
+export function indexHasChanges(cwd: string): boolean {
+  const result = git(["status", "--porcelain"], { cwd, allowFailure: true });
+  if (result.code !== 0) return false;
+  return result.stdout.split("\n").some((line) => {
+    if (line.length < 3) return false;
+    const index = line[0] as string;
+    return index !== " " && index !== "?" && index !== "!";
+  });
 }

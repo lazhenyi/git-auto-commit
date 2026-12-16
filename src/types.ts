@@ -32,6 +32,13 @@ export interface DiffSegment {
   text: string;
 }
 
+export interface DiffHunk {
+  path: string;
+  /** 1-based index as shown to the model. */
+  index: number;
+  text: string;
+}
+
 export interface DiffBundle {
   /** Every change we are allowed to commit, in stable (path-sorted) order. */
   files: FileChange[];
@@ -44,6 +51,16 @@ export interface DiffBundle {
   truncatedFiles: string[];
   /** Paths excluded by config; listed for the model but without diff content. */
   excludedFiles: string[];
+  /** Per-file hunks, present when hunk-level selection is enabled. */
+  hunks?: DiffHunk[];
+  /** Raw segments, kept so selected hunks can be re-applied to the index. */
+  segments?: DiffSegment[];
+}
+
+/** Hunks the model chose for one file (`--select --hunks`). */
+export interface HunkSelection {
+  path: string;
+  hunks: number[];
 }
 
 export interface CommitPlanItem {
@@ -53,6 +70,8 @@ export interface CommitPlanItem {
   body?: string;
   breaking: boolean;
   files: string[];
+  /** Only these hunks of `path` are committed; the rest stay in the work tree. */
+  hunkSelection?: HunkSelection[];
 }
 
 export interface Message {
@@ -96,6 +115,14 @@ export interface Settings {
   fallback: boolean;
   /** Only commit what is already in the index. */
   stagedOnly: boolean;
+  /** Rewrite the previous commit instead of creating a new one. */
+  amend: boolean;
+  /** With `select`: let the model choose individual hunks. */
+  hunks: boolean;
+  /** Bypass the merge/rebase safety guard. */
+  force: boolean;
+  /** Show elapsed time and cost estimates. */
+  progress: boolean;
   yes: boolean;
   /** `--no`: never prompt and abort when there is something to commit. */
   neverPrompt: boolean;
@@ -132,6 +159,9 @@ export interface ConfigFile {
   exclude?: string[];
   fallback?: boolean;
   stagedOnly?: boolean;
+  amend?: boolean;
+  hunks?: boolean;
+  progress?: boolean;
   push?: boolean;
 }
 
@@ -142,6 +172,9 @@ export interface CliFlags extends Partial<ConfigFile> {
   dryRun?: boolean;
   json?: boolean;
   debug?: boolean;
+  amend?: boolean;
+  hunks?: boolean;
+  progress?: boolean;
   forceType?: string;
   forceScope?: string;
   configPath?: string;

@@ -1,6 +1,6 @@
 import { PlanError } from "./errors.ts";
 import { localDate, renderTemplate } from "./template.ts";
-import type { CommitPlanItem, FileChange, Message } from "./types.ts";
+import type { CommitPlanItem, FileChange, HunkSelection, Message } from "./types.ts";
 
 export const COMMIT_TYPES = [
   "feat",
@@ -107,6 +107,7 @@ export interface RawCommit {
   body?: string;
   breaking?: boolean;
   files?: string[];
+  hunks?: HunkSelection[];
 }
 
 /** Pulls JSON out of a model answer that may contain prose or code fences. */
@@ -167,6 +168,7 @@ function toRawCommit(value: unknown): RawCommit | undefined {
   const files = Array.isArray(record.files)
     ? record.files.filter((file): file is string => typeof file === "string")
     : undefined;
+  const hunks = toHunkSelection(record.hunks);
   return {
     type: typeof record.type === "string" ? record.type : undefined,
     scope: typeof record.scope === "string" ? record.scope : undefined,
@@ -180,7 +182,33 @@ function toRawCommit(value: unknown): RawCommit | undefined {
     body: typeof record.body === "string" ? record.body : undefined,
     breaking: record.breaking === true || record.breaking === "true",
     files,
+    hunks,
   };
+}
+
+/** Accepts `[{path, hunks:[1,2]}]` in the handful of shapes models produce. */
+function toHunkSelection(value: unknown): HunkSelection[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const entries: HunkSelection[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const path = typeof record.path === "string" ? record.path.trim() : "";
+    if (!path) continue;
+    const raw = Array.isArray(record.hunks)
+      ? record.hunks
+      : Array.isArray(record.lines)
+        ? record.lines
+        : [];
+    const indexes = raw
+      .map((entry) => (typeof entry === "number" ? entry : Number(entry)))
+      .filter((entry) => Number.isFinite(entry) && entry > 0)
+      .map((entry) => Math.trunc(entry));
+    const unique = [...new Set(indexes)];
+    if (unique.length === 0) continue;
+    entries.push({ path, hunks: unique });
+  }
+  return entries.length > 0 ? entries : undefined;
 }
 
 /** Accepts the handful of shapes models like to produce. */
@@ -256,6 +284,8 @@ export interface NormalizeOptions {
   forceScope?: string;
   /** `plain` drops the `type(scope):` prefix from the subject line. */
   typeStyle?: "conventional" | "plain";
+  /** Hunk count per path; present only when hunk-level selection is enabled. */
+  hunkCounts?: Map<string, number>;
 }
 
 function cleanScope(scope: string | undefined): string | undefined {
@@ -388,6 +418,20 @@ export function normalizeCommit(raw: RawCommit, options: NormalizeOptions): Comm
   const files = (raw.files ?? []).map((file) => file.trim()).filter((file) => options.files.includes(file));
   const uniqueFiles = [...new Set(files)];
 
+  let hunkSelection: HunkSelection[] | undefined;
+  if (options.hunkCounts) {
+    const entries: HunkSelection[] = [];
+    for (const entry of raw.hunks ?? []) {
+      const max = options.hunkCounts.get(entry.path);
+      if (!max) continue;
+      const indexes = entry.hunks.filter((index) => index <= max);
+      if (indexes.length === 0) continue;
+      entries.push({ path: entry.path, hunks: [...new Set(indexes)] });
+      if (!uniqueFiles.includes(entry.path)) uniqueFiles.push(entry.path);
+    }
+    if (entries.length > 0) hunkSelection = entries;
+  }
+
   const resolvedType = normalizeType(options.forceType ?? type);
   const resolvedSubject = cleanSubject(
     subject || `${resolvedType === "chore" ? "update" : resolvedType} changes`,
@@ -402,6 +446,7 @@ export function normalizeCommit(raw: RawCommit, options: NormalizeOptions): Comm
     ...(resolvedBody ? { body: resolvedBody } : {}),
     breaking,
     files: uniqueFiles,
+    ...(hunkSelection ? { hunkSelection } : {}),
   };
 }
 

@@ -10,8 +10,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { git, repoRoot } from "./git.ts";
+import { dirname, isAbsolute, join } from "node:path";
+import { absoluteGitDir, busyReason, git, repoRoot } from "./git.ts";
 import { resolveSettings } from "./config.ts";
 import { expandHome, resolveTemplatePath } from "./template.ts";
 import { runAutoCommit } from "./commit.ts";
@@ -97,30 +97,6 @@ async function readStdinPayload(timeoutMs = 1500): Promise<string> {
     clearTimeout(timer);
   }
   return Buffer.concat(chunks).toString("utf8");
-}
-
-function absoluteGitDir(cwd: string): string | undefined {
-  const result = git(["rev-parse", "--absolute-git-dir"], { cwd, allowFailure: true });
-  if (result.code !== 0) return undefined;
-  const value = result.stdout.trim();
-  if (!value) return undefined;
-  return isAbsolute(value) ? value : resolve(cwd, value);
-}
-
-/** Git operations during which an automatic commit would be wrong. */
-function busyReason(gitDir: string): string | undefined {
-  const markers: [string, string][] = [
-    ["MERGE_HEAD", "merge in progress"],
-    ["CHERRY_PICK_HEAD", "cherry-pick in progress"],
-    ["REVERT_HEAD", "revert in progress"],
-    ["BISECT_LOG", "bisect in progress"],
-    ["rebase-merge", "rebase in progress"],
-    ["rebase-apply", "rebase in progress"],
-  ];
-  for (const [marker, reason] of markers) {
-    if (existsSync(join(gitDir, marker))) return reason;
-  }
-  return undefined;
 }
 
 function acquireLock(gitDir: string): string | undefined {

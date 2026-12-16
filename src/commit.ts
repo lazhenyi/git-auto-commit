@@ -4,21 +4,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chat } from "./ai.ts";
 import { collectDiff } from "./diff.ts";
+import { GacError, PlanError, UsageError } from "./errors.ts";
 import {
-  currentBranch,
+  applyPatchToIndex,
+  busyOperation,
   collectChanges,
   commit,
+  currentBranch,
   gitConfigValue,
   hasStagedChanges,
-  push as pushBranch,
+  indexHasChanges,
+  isHeadPushed,
+  lastCommitMessage,
   pathsWithUnstagedChanges,
+  preCommitHookPath,
+  push as pushBranch,
   recentSubjects,
   repoRoot,
   shortHead,
   stageAll,
   stagePaths,
 } from "./git.ts";
-import { GacError } from "./errors.ts";
+import { buildHunkPatch, hunkCounts, parseFileDiff, type ParsedFileDiff } from "./hunks.ts";
 import {
   buildFallbackPlan,
   extractJson,
@@ -26,11 +33,12 @@ import {
   inferLanguage,
   normalizePlan,
   validateMessage,
+  type NormalizeOptions,
 } from "./message.ts";
 import { buildMessages } from "./prompt.ts";
 import { localDate } from "./template.ts";
 import type { CommitPlanItem, FileChange, Message, Settings } from "./types.ts";
-import { color, confirm, log, printMessage, setJsonMode } from "./ui.ts";
+import { color, confirm, formatUsage, log, printMessage, setJsonMode } from "./ui.ts";
 
 export interface RunOptions {
   cwd: string;
@@ -54,6 +62,8 @@ export interface RunResult {
   /** Changed files the model chose not to commit (`--select`). */
   uncommitted?: string[];
   usage?: { inputTokens?: number; outputTokens?: number };
+  /** True when the result rewrote an existing commit instead of adding one. */
+  amended?: boolean;
 }
 
 export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
@@ -62,6 +72,29 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
   setJsonMode(settings.json);
 
   const root = repoRoot(options.cwd);
+
+  validateCombinations(settings);
+
+  // Committing during a merge or rebase is almost always a mistake; the agent
+  // hooks skip those states, and the manual path has to agree.
+  if (!settings.force) {
+    const busy = busyOperation(root);
+    if (busy) {
+      throw new GacError(`Refusing to commit while ${busy}.`, {
+        hint:
+          "Finish it (`git merge --continue`, `git rebase --continue`) or abort it, " +
+          "then retry. Pass --force to commit anyway.",
+      });
+    }
+  }
+
+  // Hunk mode commits straight from the index, so anything already staged
+  // would be swept into the selected commit.
+  if (settings.hunks && indexHasChanges(root)) {
+    throw new GacError("Hunk selection needs an empty index.", {
+      hint: "Run `git reset` to unstage everything, then retry with `--select --hunks`.",
+    });
+  }
 
   log.step(`Reading changes in ${color.bold(root)}`);
   const files = collectChanges(root, settings.stagedOnly);
@@ -82,6 +115,15 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     };
   }
 
+  const conflicted = files.filter((file) => file.status === "unmerged");
+  if (conflicted.length > 0) {
+    const shown = conflicted.slice(0, 10).map((file) => file.path).join(", ");
+    const more = conflicted.length > 10 ? `, … (+${conflicted.length - 10})` : "";
+    throw new GacError(`Unresolved conflicts: ${shown}${more}`, {
+      hint: "Resolve them and `git add` the result first; gac never commits conflict markers.",
+    });
+  }
+
   // `--no` is a CI gate: abort before spending a model call or touching the index.
   if (settings.neverPrompt) {
     log.info("Aborted: --no was given.");
@@ -95,6 +137,7 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     budget: settings.maxDiffChars,
     exclude: settings.exclude,
     files,
+    ...(settings.hunks ? { hunks: true } : {}),
   });
   if (bundle.truncated) {
     log.warn(
@@ -106,42 +149,52 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
   const branch = currentBranch(root);
   const subjects = recentSubjects(root);
   const language = settings.language === "auto" ? inferLanguage(subjects) : settings.language;
-  const messages = buildMessages({
+  const previousMessage = settings.amend ? lastCommitMessage(root) : undefined;
+  const prompt = buildMessages({
     branch,
     recentSubjects: subjects,
     bundle,
     language,
     split: settings.split,
     select: settings.select,
+    ...(settings.hunks ? { hunks: true } : {}),
+    ...(previousMessage ? { previousMessage } : {}),
     ...(settings.template ? { template: settings.template } : {}),
     typeStyle: settings.typeStyle,
     instructions: settings.instructions,
   });
 
   log.step(`Asking ${settings.ai.provider}/${settings.ai.model} for a commit message`);
+  const planStarted = Date.now();
+  const hunkMap = settings.hunks ? hunkCounts(bundle.hunks ?? []) : undefined;
+  const normalizeOptions: NormalizeOptions & { split: boolean; select?: boolean } = {
+    files: bundle.files.map((file) => file.path),
+    split: settings.split,
+    select: settings.select,
+    typeStyle: settings.typeStyle,
+    ...(settings.forceType ? { forceType: settings.forceType } : {}),
+    ...(settings.forceScope ? { forceScope: settings.forceScope } : {}),
+    ...(hunkMap ? { hunkCounts: hunkMap } : {}),
+  };
+
   let plan: CommitPlanItem[];
   let usage: RunResult["usage"];
 
   try {
-    const response = await chat(settings.ai, { system: messages.system, user: messages.user, json: true }, {
-      debug: settings.debug ? log.debug : undefined,
-      ...(env.GAC_RETRY_DELAY_MS ? { retryDelayMs: Number(env.GAC_RETRY_DELAY_MS) } : {}),
-    });
+    const response = await requestPlan(settings, prompt, normalizeOptions, env);
+    plan = response.plan;
     usage = response.usage;
-    plan = normalizePlan(extractJson(response.text), {
-      files: bundle.files.map((file) => file.path),
-      split: settings.split,
-      select: settings.select,
-      typeStyle: settings.typeStyle,
-      ...(settings.forceType ? { forceType: settings.forceType } : {}),
-      ...(settings.forceScope ? { forceScope: settings.forceScope } : {}),
-    });
   } catch (error) {
     if (!settings.fallback) throw error;
     log.warn(`Model call failed (${error instanceof Error ? error.message : String(error)}).`);
     log.warn("Falling back to a heuristic message because `fallback` is enabled.");
     plan = buildFallbackPlan(files);
     if (plan.length === 0) throw error;
+  }
+
+  if (settings.progress) {
+    const seconds = ((Date.now() - planStarted) / 1000).toFixed(1);
+    log.info(color.gray(`  took ${seconds}s${formatUsage(usage, env)}`));
   }
 
   const templateData = settings.template
@@ -178,13 +231,15 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     }
   }
 
+  if (plan.length > 1) warnAboutPreCommitHook(root, plan.length, settings);
+
   // A quality gate that never blocks: printf-style warnings only.
   for (const message of formatted) {
     const problems = validateMessage(message, { customTemplate: Boolean(settings.template) });
     if (problems.length > 0) log.warn(`Commit message check: ${problems.join("; ")}.`);
   }
 
-  printPlan(plan, formatted, settings.split, settings.select);
+  printPlan(plan, formatted, settings.split, settings.select, settings.amend);
 
   const selectedFiles = new Set(plan.flatMap((item) => item.files));
   const unselected = settings.select
@@ -203,6 +258,7 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
       skippedReason: "dry-run",
       ...(settings.select ? { uncommitted: unselected } : {}),
       ...(usage ? { usage } : {}),
+      ...(settings.amend ? { amended: true } : {}),
     };
   }
 
@@ -229,46 +285,77 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
 
   if (!settings.yes) {
     const answer = await confirm(`Commit${plan.length > 1 ? ` ${plan.length} times` : ""}?`, {
-      allowEdit: plan.length === 1,
+      allowEdit: true,
     });
     if (answer === "no") {
       log.info("Aborted.");
       return { root, plan, messages: formatted, committed: [], pushed: false, skippedReason: "declined" };
     }
     if (answer === "edit") {
-      const edited = editMessage(formatted[0] as Message, env);
-      if (!edited) {
-        log.info("Aborted.");
-        return { root, plan, messages: formatted, committed: [], pushed: false, skippedReason: "declined" };
+      if (plan.length === 1) {
+        const edited = editMessage(formatted[0] as Message, env);
+        if (!edited) {
+          log.info("Aborted.");
+          return { root, plan, messages: formatted, committed: [], pushed: false, skippedReason: "declined" };
+        }
+        finalMessages = [edited];
+        plan = [{ ...(plan[0] as CommitPlanItem), subject: stripHeader(edited.subject, plan[0]?.type) }];
+        printMessage(edited.subject, edited.body);
+      } else {
+        const edited = editMessages(formatted, env);
+        if (!edited) {
+          log.info("Aborted.");
+          return { root, plan, messages: formatted, committed: [], pushed: false, skippedReason: "declined" };
+        }
+        finalMessages = edited;
+        plan = plan.map((item, index) => ({
+          ...item,
+          subject: stripHeader((edited[index] as Message).subject, item.type),
+        }));
       }
-      finalMessages = [edited];
-      plan = [{ ...(plan[0] as CommitPlanItem), subject: stripHeader(edited.subject, plan[0]?.type) }];
-      printMessage(edited.subject, edited.body);
     }
   }
 
-  if (!settings.stagedOnly && !settings.select) {
+  if (settings.amend && isHeadPushed(root)) {
+    log.warn("HEAD is already pushed; --amend rewrites published history. Force-push it or reset instead.");
+  }
+
+  if (!settings.stagedOnly && !settings.select && !settings.hunks) {
     log.step("Staging changes");
     stageAll(root);
   }
 
+  const parsedSegments = settings.hunks ? parseSegments(bundle.segments ?? []) : undefined;
   const committed: CommittedEntry[] = [];
   for (let index = 0; index < plan.length; index += 1) {
     const item = plan[index] as CommitPlanItem;
     const message = finalMessages[index] as Message;
     const isLast = index === plan.length - 1;
+    const amend = settings.amend && index === 0;
+    const hunkEntry = item.hunkSelection ?? [];
+    const usesHunks = Boolean(parsedSegments) && hunkEntry.length > 0;
     // In select mode every commit is restricted to its own files, so staged
     // leftovers the model did not choose are never swept in.
-    const paths = settings.select || !isLast ? commitPaths(item.files, bundle.files) : undefined;
+    const paths = usesHunks || amend
+      ? undefined
+      : settings.select || !isLast
+        ? commitPaths(item.files, bundle.files)
+        : undefined;
 
-    log.step(
-      plan.length > 1
-        ? `Committing ${index + 1}/${plan.length}: ${color.bold(message.subject)}`
-        : `Committing: ${color.bold(message.subject)}`,
-    );
+    if (!amend) {
+      log.step(
+        plan.length > 1
+          ? `Committing ${index + 1}/${plan.length}: ${color.bold(message.subject)}`
+          : `Committing: ${color.bold(message.subject)}`,
+      );
+    }
 
     try {
-      if (settings.select && !settings.stagedOnly) {
+      if (usesHunks && parsedSegments) {
+        applyPatchToIndex(root, buildHunkPatch(parsedSegments, hunkEntry));
+        const whole = item.files.filter((file) => !hunkEntry.some((entry) => entry.path === file));
+        if (whole.length > 0) stagePaths(root, commitPaths(whole, bundle.files));
+      } else if (settings.select && !settings.stagedOnly) {
         stagePaths(root, commitPaths(item.files, bundle.files));
       }
       const sha = commit({
@@ -277,6 +364,7 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
         ...(message.body ? { body: message.body } : {}),
         ...(paths ? { paths } : {}),
         ...(settings.noVerify ? { noVerify: true } : {}),
+        ...(amend ? { amend: true } : {}),
       });
 
       committed.push({ sha: sha || shortHead(root), subject: message.subject, files: item.files });
@@ -316,7 +404,105 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     pushed,
     ...(settings.select ? { uncommitted } : {}),
     ...(usage ? { usage } : {}),
+    ...(settings.amend ? { amended: true } : {}),
   };
+}
+
+/** Flag combinations that make no sense, rejected before any work happens. */
+function validateCombinations(settings: Settings): void {
+  if (settings.hunks && !settings.select) {
+    throw new UsageError("--hunks only works together with --select.", "Use `gac --select --hunks`.");
+  }
+  if (settings.hunks && settings.stagedOnly) {
+    throw new UsageError(
+      "--hunks stages hunks itself, so it cannot be combined with --staged.",
+      "Drop --staged and let gac encode the selected hunks, or select whole files instead.",
+    );
+  }
+  if (settings.amend && (settings.split || settings.select)) {
+    throw new UsageError(
+      "--amend rewrites a single commit, so it cannot be combined with --split or --select.",
+    );
+  }
+}
+
+/**
+ * One model call plus, when the answer cannot be used, a single repair call that
+ * shows the model its own error. Malformed JSON used to be a dead end.
+ */
+async function requestPlan(
+  settings: Settings,
+  prompt: { system: string; user: string },
+  normalizeOptions: NormalizeOptions & { split: boolean; select?: boolean },
+  env: NodeJS.ProcessEnv,
+): Promise<{ plan: CommitPlanItem[]; usage?: RunResult["usage"] }> {
+  let user = prompt.user;
+  let usage: RunResult["usage"];
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const response = await chat(
+      settings.ai,
+      { system: prompt.system, user, json: true },
+      {
+        ...(settings.debug ? { debug: log.debug } : {}),
+        ...(env.GAC_RETRY_DELAY_MS ? { retryDelayMs: Number(env.GAC_RETRY_DELAY_MS) } : {}),
+      },
+    );
+    usage = mergeUsage(usage, response.usage);
+
+    try {
+      return { plan: normalizePlan(extractJson(response.text), normalizeOptions), ...(usage ? { usage } : {}) };
+    } catch (error) {
+      lastError = error;
+      if (!(error instanceof PlanError) || attempt === 2) throw error;
+      log.warn(`The model's answer could not be used (${firstLineOf(error.message)}). Asking again with the error.`);
+      user = `${user}\n\nThe previous answer was rejected: ${error.message}\n` +
+        "Answer again with a corrected JSON object only.";
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new GacError("The model call failed.");
+}
+
+function mergeUsage(
+  previous: RunResult["usage"],
+  next: { inputTokens?: number; outputTokens?: number } | undefined,
+): RunResult["usage"] {
+  if (!previous) return next;
+  if (!next) return previous;
+  return {
+    ...(previous.inputTokens !== undefined || next.inputTokens !== undefined
+      ? { inputTokens: (previous.inputTokens ?? 0) + (next.inputTokens ?? 0) }
+      : {}),
+    ...(previous.outputTokens !== undefined || next.outputTokens !== undefined
+      ? { outputTokens: (previous.outputTokens ?? 0) + (next.outputTokens ?? 0) }
+      : {}),
+  };
+}
+
+function firstLineOf(text: string): string {
+  return text.split("\n")[0]?.trim() ?? text;
+}
+
+/** Tells the user once that --split runs their pre-commit hook repeatedly. */
+function warnAboutPreCommitHook(root: string, commits: number, settings: Settings): void {
+  if (settings.noVerify) return;
+  const hook = preCommitHookPath(root);
+  if (!hook) return;
+  log.warn(
+    `A pre-commit hook is installed (${hook}) and --split creates ${commits} commits, ` +
+      "so it runs once per commit and must accept partial staging.",
+  );
+}
+
+function parseSegments(segments: { path: string; text: string }[]): ParsedFileDiff[] {
+  const parsed: ParsedFileDiff[] = [];
+  for (const segment of segments) {
+    const file = parseFileDiff(segment);
+    if (file) parsed.push(file);
+  }
+  return parsed;
 }
 
 /**
@@ -352,7 +538,15 @@ function printPlan(
   messages: Message[],
   split: boolean,
   select = false,
+  amend = false,
 ): void {
+  if (amend) {
+    const message = messages[0] as Message;
+    log.info(color.bold("\nAmending the previous commit"));
+    printMessage(message.subject, message.body);
+    return;
+  }
+
   if (select || (split && plan.length > 1)) {
     const title = plan.length === 1 ? "Plan: 1 commit" : `Plan: ${plan.length} commits`;
     log.info(`\n${color.bold(title)}`);
@@ -372,13 +566,49 @@ function printPlan(
 
 /** Opens $EDITOR on the draft message. Returns undefined when nothing is left. */
 export function editMessage(message: Message, env: NodeJS.ProcessEnv = process.env): Message | undefined {
+  const draft = `${message.subject}\n${message.body ? `\n${message.body}\n` : ""}`;
+  const edited = editInEditor(draft, env);
+  if (!edited) return undefined;
+
+  const [header, ...rest] = edited.split("\n");
+  const subject = (header ?? "").trim();
+  // An empty first line is how a user cancels the edit.
+  if (!subject) return undefined;
+  const body = rest.join("\n").trim();
+  return {
+    subject,
+    ...(body ? { body } : {}),
+  };
+}
+
+/**
+ * Edits every message of a multi-commit plan one after another. Returns
+ * undefined when the user cancels (leaves any message empty).
+ */
+export function editMessages(messages: Message[], env: NodeJS.ProcessEnv = process.env): Message[] | undefined {
+  const out: Message[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index] as Message;
+    log.info(color.gray(`Editing commit ${index + 1}/${messages.length} in $EDITOR`));
+    const draft = `${message.subject}\n${message.body ? `\n${message.body}\n` : ""}`;
+    const edited = editInEditor(draft, env);
+    if (!edited) return undefined;
+    const [header, ...rest] = edited.split("\n");
+    const subject = (header ?? "").trim();
+    if (!subject) return undefined;
+    const body = rest.join("\n").trim();
+    out.push({ subject, ...(body ? { body } : {}) });
+  }
+  return out;
+}
+
+function editInEditor(draft: string, env: NodeJS.ProcessEnv): string | undefined {
   const editor =
     env.VISUAL?.trim() ||
     env.EDITOR?.trim() ||
     (process.platform === "win32" ? "notepad" : "vi");
   const dir = mkdtempSync(join(tmpdir(), "gac-"));
   const file = join(dir, "COMMIT_EDITMSG");
-  const draft = `${message.subject}\n${message.body ? `\n${message.body}\n` : ""}`;
   writeFileSync(file, draft, "utf8");
 
   try {
@@ -389,17 +619,7 @@ export function editMessage(message: Message, env: NodeJS.ProcessEnv = process.e
     const edited = readFileSync(file, "utf8")
       .replace(/\r\n/g, "\n")
       .trim();
-    if (!edited) return undefined;
-
-    const [header, ...rest] = edited.split("\n");
-    const subject = (header ?? "").trim();
-    // An empty first line is how a user cancels the edit.
-    if (!subject) return undefined;
-    const body = rest.join("\n").trim();
-    return {
-      subject,
-      ...(body ? { body } : {}),
-    };
+    return edited || undefined;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

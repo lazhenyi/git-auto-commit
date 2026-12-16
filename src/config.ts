@@ -9,6 +9,8 @@ import type { CliFlags, ConfigFile, Language, Provider, Settings } from "./types
 
 export const REPO_CONFIG_FILES = [".gac.json", ".git-auto-commit.json"] as const;
 export const USER_CONFIG_DIR = "git-auto-commit";
+/** Repo-level ignore file: one glob per line, same semantics as `exclude`. */
+export const IGNORE_FILE = ".gacignore";
 
 export const DEFAULTS = {
   provider: "openai" as Provider,
@@ -26,6 +28,9 @@ export const DEFAULTS = {
   instructions: "",
   fallback: false,
   stagedOnly: false,
+  amend: false,
+  hunks: false,
+  progress: true,
 };
 
 export function userConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -288,7 +293,11 @@ export interface ResolveSettingsInput {
 export interface ResolvedSettings {
   settings: Settings;
   sources: { userConfig?: string; repoConfig?: string; explicitConfig?: string };
+  /** Which layer decided each setting, for `gac config`. */
+  origins: Record<string, SettingOrigin>;
 }
+
+export type SettingOrigin = "flag" | "environment" | "repo" | "user" | "explicit" | "default";
 
 export function resolveSettings(input: ResolveSettingsInput): ResolvedSettings {
   const env = input.env ?? process.env;
@@ -330,6 +339,9 @@ export function resolveSettings(input: ResolveSettingsInput): ResolvedSettings {
     ...(flags.exclude ? { exclude: flags.exclude } : {}),
     ...(flags.fallback !== undefined ? { fallback: flags.fallback } : {}),
     ...(flags.stagedOnly !== undefined ? { stagedOnly: flags.stagedOnly } : {}),
+    ...(flags.amend !== undefined ? { amend: flags.amend } : {}),
+    ...(flags.hunks !== undefined ? { hunks: flags.hunks } : {}),
+    ...(flags.progress !== undefined ? { progress: flags.progress } : {}),
     ...(flags.push !== undefined ? { push: flags.push } : {}),
   };
 
@@ -385,8 +397,9 @@ export function resolveSettings(input: ResolveSettingsInput): ResolvedSettings {
     throw new UsageError("maxTokens must be at least 64.");
   }
 
+  const ignored = readIgnoreFile(input.root);
   const userExclude = layered.exclude ?? [];
-  const exclude = [...new Set([...DEFAULT_EXCLUDE, ...userExclude])];
+  const exclude = [...new Set([...DEFAULT_EXCLUDE, ...ignored, ...userExclude])];
 
   const settings: Settings = {
     ai: {
@@ -411,6 +424,10 @@ export function resolveSettings(input: ResolveSettingsInput): ResolvedSettings {
     exclude,
     fallback: layered.fallback ?? DEFAULTS.fallback,
     stagedOnly: layered.stagedOnly ?? DEFAULTS.stagedOnly,
+    amend: layered.amend ?? DEFAULTS.amend,
+    hunks: layered.hunks ?? DEFAULTS.hunks,
+    force: flags.force ?? false,
+    progress: layered.progress ?? DEFAULTS.progress,
     yes: flags.yes ?? false,
     neverPrompt: flags.no ?? false,
     dryRun: flags.dryRun ?? false,
@@ -427,7 +444,76 @@ export function resolveSettings(input: ResolveSettingsInput): ResolvedSettings {
     ...(readable(userPath) && !explicitPath ? { userConfig: userPath } : {}),
   };
 
-  return { settings, sources };
+  const layers: { name: SettingOrigin; data: ConfigFile }[] = [
+    { name: "flag", data: fromFlags },
+    { name: "environment", data: fromEnv },
+    { name: "repo", data: repo },
+    { name: "user", data: user },
+    { name: "explicit", data: explicit },
+  ];
+
+  const origins: Record<string, SettingOrigin> = {};
+  for (const key of ORIGIN_KEYS) origins[key] = originOf(layers, key);
+  // The key has provider-specific fallbacks that no single layer records.
+  if (origins.apiKey === "default" && (env.GAC_API_KEY || env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY)) {
+    origins.apiKey = "environment";
+  }
+  if (ignored.length > 0) origins.exclude = originOf(layers, "exclude") === "default" ? "repo" : origins.exclude ?? "default";
+
+  return { settings, sources, origins };
+}
+
+const ORIGIN_KEYS: (keyof ConfigFile)[] = [
+  "provider",
+  "baseUrl",
+  "model",
+  "apiKey",
+  "temperature",
+  "maxTokens",
+  "timeoutMs",
+  "language",
+  "maxDiffChars",
+  "split",
+  "select",
+  "emoji",
+  "noVerify",
+  "typeStyle",
+  "instructions",
+  "template",
+  "templateFile",
+  "exclude",
+  "fallback",
+  "stagedOnly",
+  "amend",
+  "hunks",
+  "progress",
+  "push",
+];
+
+function originOf(
+  layers: { name: SettingOrigin; data: ConfigFile }[],
+  key: keyof ConfigFile,
+): SettingOrigin {
+  for (const layer of layers) {
+    const value = layer.data[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    return layer.name;
+  }
+  return "default";
+}
+
+/** Reads `.gacignore`; malformed or missing files simply contribute nothing. */
+export function readIgnoreFile(root: string): string[] {
+  try {
+    return readFileSync(join(root, IGNORE_FILE), "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"));
+  } catch {
+    return [];
+  }
 }
 
 function readable(path: string): boolean {
@@ -468,6 +554,9 @@ export function redactSettings(settings: Settings): Record<string, unknown> {
     exclude: settings.exclude,
     fallback: settings.fallback,
     stagedOnly: settings.stagedOnly,
+    amend: settings.amend,
+    hunks: settings.hunks,
+    progress: settings.progress,
     push: settings.push,
     ...(settings.forceType ? { forceType: settings.forceType } : {}),
     ...(settings.forceScope ? { forceScope: settings.forceScope } : {}),

@@ -78,7 +78,7 @@ test("truncateSegments keeps everything when it fits", () => {
   assert.match(result.text, /\+new/);
 });
 
-test("truncateSegments cuts a large segment in half", () => {
+test("truncateSegments cuts a large segment but keeps the later files", () => {
   const segments = [
     { path: "a", text: "a".repeat(500) },
     { path: "b", text: "b".repeat(1500) },
@@ -86,20 +86,35 @@ test("truncateSegments cuts a large segment in half", () => {
   ];
   const result = truncateSegments(segments, { budget: 1102 });
   assert.equal(result.truncated, true);
-  assert.deepEqual(result.truncatedFiles, ["b", "c"]);
+  assert.deepEqual(result.truncatedFiles, ["a", "b", "c"]);
   assert.match(result.text, /diff for b truncated/);
   assert.match(result.text, /shortened/);
 });
 
-test("truncateSegments drops remainders that are too small to be useful", () => {
+test("truncateSegments gives every file a share instead of starving the tail", () => {
   const segments = [
-    { path: "a", text: "a".repeat(500) },
-    { path: "c", text: "c".repeat(500) },
+    { path: "big.ts", text: "x".repeat(5000) },
+    { path: "small.ts", text: "y".repeat(100) },
+    { path: "tail.ts", text: "z".repeat(3000) },
   ];
+  const result = truncateSegments(segments, { budget: 3000 });
+  assert.equal(result.truncated, true);
+  // The small file still arrives whole, and the file after the big one is not dropped.
+  assert.ok(result.text.includes("y".repeat(100)));
+  assert.match(result.text, /diff for tail\.ts truncated/);
+  assert.deepEqual(result.truncatedFiles, ["big.ts", "tail.ts"]);
+  assert.ok(result.text.length <= 3200);
+});
+
+test("truncateSegments lists files that only get a tiny slice", () => {
+  const segments = Array.from({ length: 5 }, (_, index) => ({
+    path: `f${index}.ts`,
+    text: "x".repeat(5000),
+  }));
   const result = truncateSegments(segments, { budget: 700 });
   assert.equal(result.truncated, true);
-  assert.deepEqual(result.truncatedFiles, ["c"]);
-  assert.ok(!result.text.includes("ccc"));
+  assert.equal(result.truncatedFiles.length, 5);
+  assert.ok(!result.text.includes("xxxx"));
   assert.match(result.text, /token budget/);
 });
 

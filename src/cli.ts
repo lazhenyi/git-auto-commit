@@ -68,6 +68,11 @@ const BOOLEAN_FLAGS: Record<string, { key: keyof CliFlags; value: boolean }> = {
   "-s": { key: "stagedOnly", value: true },
   "--all": { key: "stagedOnly", value: false },
   "-a": { key: "stagedOnly", value: false },
+  "--amend": { key: "amend", value: true },
+  "--hunks": { key: "hunks", value: true },
+  "--hunk": { key: "hunks", value: true },
+  "--progress": { key: "progress", value: true },
+  "--no-progress": { key: "progress", value: false },
   "--push": { key: "push", value: true },
   "--json": { key: "json", value: true },
   "--debug": { key: "debug", value: true },
@@ -202,6 +207,8 @@ ${color.bold("Scope")}
   -s, --staged                  Commit only what is already staged
       --split, --batches        Let the model split the change into several commits
       --select                  Let the model pick which files to commit now
+      --hunks                   With --select: let it pick individual hunks
+      --amend                   Rewrite the previous commit instead of adding one
       --push                    Push after committing
 
 ${color.bold("Model")}
@@ -211,6 +218,7 @@ ${color.bold("Model")}
       --api-key <key>           Override GAC_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
       --lang <code>             en (default), zh, ja, ko, or auto to follow recent commits
       --max-diff-chars <n>      Diff budget in characters (default: 48000)
+      --max-tokens <n>          Response budget in tokens (default: 2048)
       --temperature <n>         Sampling temperature (default: 0.2)
       --timeout <ms>            Request timeout (default: 60000)
 
@@ -230,6 +238,8 @@ ${color.bold("Behaviour")}
   -n, --dry-run                 Print the message but do not commit
       --no-verify               Pass --no-verify to git commit
       --fallback                Build a heuristic message if the model fails
+      --no-progress             Hide the elapsed time and cost line
+      --force                   Commit even during a merge, rebase or cherry-pick
       --json                    Machine-readable output on stdout
   -d, --debug                   Show HTTP and retry details
       --config <path>           Use a specific config file
@@ -420,15 +430,22 @@ async function main(argv: string[]): Promise<number> {
     } catch {
       root = process.cwd();
     }
-    const { settings, sources } = resolveSettings({ flags, root, warn: log.warn });
+    const { settings, sources, origins } = resolveSettings({ flags, root, warn: log.warn });
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify({ ...redactSettings(settings), endpoint: describeEndpoint(settings.ai), sources }, null, 2)}\n`);
+      process.stdout.write(
+        `${JSON.stringify(
+          { ...redactSettings(settings), endpoint: describeEndpoint(settings.ai), origins, sources },
+          null,
+          2,
+        )}\n`,
+      );
       return 0;
     }
     log.info(color.bold("Resolved configuration"));
     for (const [key, value] of Object.entries(redactSettings(settings))) {
       const display = Array.isArray(value) ? value.join(", ") : String(value);
-      log.info(`  ${key.padEnd(14)} ${display}`);
+      const origin = origins[key] ? ` ${color.gray(`[${origins[key]}]`)}` : "";
+      log.info(`  ${key.padEnd(14)} ${display}${origin}`);
     }
     log.info(`  ${"endpoint".padEnd(14)} ${describeEndpoint(settings.ai)}`);
     const origin = Object.entries(sources);
@@ -506,12 +523,23 @@ const isMain = (() => {
 })();
 
 if (isMain) {
-  main(process.argv.slice(2))
+  const argv = process.argv.slice(2);
+  // Parse once here so the error path knows about --json / --debug even when
+  // the command itself fails halfway through.
+  let parsedFlags: CliFlags | undefined;
+  try {
+    parsedFlags = parseArgs(argv).flags;
+  } catch {
+    parsedFlags = undefined;
+  }
+  const wantsJson = parsedFlags?.json ?? jsonRequested(argv);
+  const wantsDebug = parsedFlags?.debug === true;
+
+  main(argv)
     .then((code) => {
       process.exitCode = code;
     })
     .catch((error: unknown) => {
-      const wantsJson = jsonRequested(process.argv.slice(2));
       if (error instanceof GacError) {
         log.error(error.message);
         if (error.hint) log.hint(error.hint);
@@ -528,7 +556,7 @@ if (isMain) {
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      log.error(error instanceof Error ? error.stack ?? message : message);
+      log.error(wantsDebug && error instanceof Error && error.stack ? error.stack : message);
       if (wantsJson) {
         process.stdout.write(
           `${JSON.stringify({ error: { message, hint: null, code: 1 } }, null, 2)}\n`,

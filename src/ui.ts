@@ -30,6 +30,41 @@ export function setJsonMode(enabled: boolean): void {
   jsonMode = enabled;
 }
 
+/**
+ * Token usage plus an optional cost estimate. Prices come from
+ * `GAC_PRICE_INPUT` / `GAC_PRICE_OUTPUT` (USD per 1M tokens) so gac never
+ * guesses a provider's pricing table.
+ */
+export function formatUsage(
+  usage: { inputTokens?: number; outputTokens?: number } | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (!usage) return "";
+  const parts: string[] = [];
+  if (usage.inputTokens !== undefined) parts.push(`${usage.inputTokens} in`);
+  if (usage.outputTokens !== undefined) parts.push(`${usage.outputTokens} out`);
+  const cost = formatCost(usage, env);
+  if (cost) parts.push(cost);
+  return parts.length > 0 ? ` (${parts.join(" / ")})` : "";
+}
+
+export function formatCost(
+  usage: { inputTokens?: number; outputTokens?: number } | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (!usage) return undefined;
+  const inputPrice = Number(env.GAC_PRICE_INPUT ?? Number.NaN);
+  const outputPrice = Number(env.GAC_PRICE_OUTPUT ?? Number.NaN);
+  if (!Number.isFinite(inputPrice) && !Number.isFinite(outputPrice)) return undefined;
+
+  const input = usage.inputTokens ?? 0;
+  const output = usage.outputTokens ?? 0;
+  const cost =
+    (input / 1_000_000) * (Number.isFinite(inputPrice) ? inputPrice : 0) +
+    (output / 1_000_000) * (Number.isFinite(outputPrice) ? outputPrice : 0);
+  return `~$${cost < 0.01 ? cost.toFixed(6) : cost.toFixed(4)}`;
+}
+
 function write(stream: NodeJS.WriteStream, text: string): void {
   (jsonMode ? process.stderr : stream).write(`${text}\n`);
 }
