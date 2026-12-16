@@ -57,7 +57,7 @@ function readConfigFile(path: string, required = false): ConfigFile {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
-  } catch (error) {
+  } catch {
     if (required) {
       throw new UsageError(`Could not read config file ${path}`, "Check the path and permissions.");
     }

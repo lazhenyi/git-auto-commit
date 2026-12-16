@@ -399,11 +399,11 @@ export function gitConfigValue(cwd: string, key: string): string | undefined {
 }
 
 export function setAlias(name: string, command: string): void {
-  git(["config", "--global", "alias." + name, command]);
+  git(["config", "--global", `alias.${name}`, command]);
 }
 
 export function unsetAlias(name: string): void {
-  git(["config", "--global", "--unset", "alias." + name], { allowFailure: true });
+  git(["config", "--global", "--unset", `alias.${name}`], { allowFailure: true });
 }
 
 /** Absolute path of the repository's git directory (works in worktrees too). */

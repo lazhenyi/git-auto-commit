@@ -31,7 +31,11 @@
     "build": "tsc -p tsconfig.build.json",
     "dev": "node src/cli.ts",
     "test": "node --test \"test/*.test.ts\"",
+    "test:coverage": "node --test --experimental-test-coverage \"test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
     "build:bin": "node scripts/build-binary.ts",
     "build:bin:all": "node scripts/build-binary.ts --all",
     "test:binary": "node --test test/binary.test.ts"
@@ -46,6 +50,7 @@
     "automation"
   ],
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/node": "^22.10.2",
     "typescript": "^5.7.2"
   },

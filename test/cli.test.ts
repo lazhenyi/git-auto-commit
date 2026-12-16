@@ -5,7 +5,7 @@ import { chmodSync, existsSync, readFileSync, mkdtempSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "../src/cli.ts";
-import { editMessage } from "../src/commit.ts";
+import { editMessage, editMessages } from "../src/commit.ts";
 import { repoRoot } from "../src/git.ts";
 import { makeRepo, openAiReply, planReply, runCli, startFakeServer } from "./helpers.ts";
 
@@ -1096,3 +1096,80 @@ test("--select --hunks refuses to run with a non-empty index", async () => {
     await server.close();
   }
 });
+
+test(".gacignore keeps a file body out of the prompt", async () => {
+  const server = await startFakeServer(() =>
+    planReply({ commits: [{ type: "feat", subject: "add notes" }] }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write(".gacignore", "generated.txt\n");
+    repo.write("generated.txt", "SECRET_BODY_MARKER\n");
+    repo.write("notes.md", "hello\n");
+
+    const result = await runCli(["--dry-run", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS], {
+      cwd: repo.path,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const prompt = String((server.requests[0]?.body.messages as { content: string }[])[1]?.content);
+    assert.match(prompt, /generated\.txt/);
+    assert.match(prompt, /\[diff omitted\]/);
+    assert.ok(!prompt.includes("SECRET_BODY_MARKER"));
+  } finally {
+    await server.close();
+  }
+});
+
+test("reports elapsed time and token usage, and --no-progress hides it", async () => {
+  const server = await startFakeServer(() =>
+    openAiReply(JSON.stringify({ commits: [{ type: "feat", subject: "timed run" }] }), {
+      prompt: 120,
+      completion: 30,
+    }),
+  );
+  const repo = makeRepo();
+  try {
+    repo.write("a.txt", "content\n");
+    const shown = await runCli(["--dry-run", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS], {
+      cwd: repo.path,
+    });
+    assert.equal(shown.status, 0, shown.stderr);
+    assert.match(shown.stdout, /took \d+\.\ds \(120 in \/ 30 out\)/);
+
+    const hidden = await runCli(
+      ["--dry-run", "--yes", "--no-progress", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path },
+    );
+    assert.equal(hidden.status, 0, hidden.stderr);
+    assert.doesNotMatch(hidden.stdout, /took \d+\.\ds/);
+  } finally {
+    await server.close();
+  }
+});
+
+test(
+  "editMessages edits every commit of a split plan",
+  { skip: process.platform === "win32" ? "needs a POSIX shell" : false },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "gac-editor-"));
+    const editor = join(dir, "editor.sh");
+    // Rewrites the subject to the message index, so both edits are observable.
+    writeFileSync(
+      editor,
+      "#!/bin/sh\nprintf 'fix: rewritten %s\\n' \"$(wc -l < \"$1\")\" > \"$1\"\n",
+      "utf8",
+    );
+    chmodSync(editor, 0o755);
+
+    const edited = editMessages(
+      [
+        { subject: "feat: one" },
+        { subject: "feat: two", body: "body" },
+      ],
+      { EDITOR: editor, VISUAL: "" },
+    );
+    assert.equal(edited?.length, 2);
+    assert.match(edited?.[0]?.subject ?? "", /rewritten/);
+    assert.match(edited?.[1]?.subject ?? "", /rewritten/);
+  },
+);

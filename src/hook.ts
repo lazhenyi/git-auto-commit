@@ -187,7 +187,7 @@ export async function runHook(options: HookRunOptions): Promise<HookRunResult> {
     env.GAC_HOOK_CWD,
     env.CLAUDE_PROJECT_DIR,
     process.cwd(),
-  ].filter((value): value is string => Boolean(value && value.trim()));
+  ].filter((value): value is string => Boolean(value?.trim()));
 
   if (env.GAC_HOOK_DISABLED && !/^(0|false|no|off)$/i.test(env.GAC_HOOK_DISABLED.trim())) {
     return { code: 0, log: "disabled by GAC_HOOK_DISABLED", committed: 0 };
