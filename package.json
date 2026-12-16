@@ -1,6 +1,6 @@
 {
   "name": "@lazhenyi/git-auto-commit",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "AI-powered `git auto commit`: read your diff, write the commit message, commit for you.",
   "license": "MIT",
   "author": "ZhenYi",

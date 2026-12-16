@@ -31,9 +31,19 @@ One line (Linux and macOS):
 curl -fsSL https://raw.githubusercontent.com/lazhenyi/git-auto-commit/main/install.sh | sh
 ```
 
+One line (Windows, PowerShell 5.1+):
+
+```powershell
+iwr -useb https://raw.githubusercontent.com/lazhenyi/git-auto-commit/main/install.ps1 | iex
+```
+
 The script downloads the latest release for your platform, verifies its SHA-256 checksum when
 available, installs it to `~/.local/bin/gac`, and prints the next steps. The binary embeds the Bun
 runtime, so it needs **neither Node.js nor Bun** at runtime — only `git`.
+
+On Windows the script installs to `%LOCALAPPDATA%\Programs\gac`, verifies `SHA256SUMS` when the
+release publishes it, and adds that directory to your user `PATH` (pass `-NoPathUpdate` to skip
+that). Windows arm64 has no native build yet; use the x64 binary under emulation.
 
 Customise the install:
 
@@ -146,18 +156,24 @@ gac hook status                 Show which agents have the hook installed
 | `-s, --staged` | Commit only what is already staged (default: the whole work tree) |
 | `--split`, `--batches` | Let the model split the change into several commits |
 | `--select` | Let the model choose which files to commit now; the rest stays uncommitted |
+| `--hunks` | With `--select`: let the model choose individual hunks inside a file |
+| `--amend` | Rewrite the previous commit instead of adding a new one |
 | `--push` | Push after committing (`-u origin HEAD` when no upstream is set) |
 | `--emoji` | Prefix the subject with an emoji, e.g. `✨ feat: ...` |
 | `--plain` | Drop the `type(scope):` prefix |
 | `--type <type>` / `--scope <scope>` | Force the commit type or scope |
 | `--lang <en\|zh\|ja\|ko\|auto>` | Message language, default `en`; `auto` follows recent commits |
 | `--max-diff-chars <n>` | Diff budget in characters (default: 48000) |
+| `--max-tokens <n>` | Response budget in tokens (default: 2048) |
 | `--exclude <glob,...>` | Extra paths whose diff body is omitted |
 | `--instructions <text>` | Extra instructions for the model |
 | `--template <path>` | Render messages from a template file (see below) |
 | `--template-text <text>` | Render messages from an inline template |
 | `--fallback` | Build a heuristic message locally if the model call fails |
 | `--no-verify` | Skip git hooks |
+| `--no-progress` | Hide the elapsed-time and token line |
+| `--force` | Commit even during a merge, rebase, cherry-pick, revert or bisect |
+| `--config <path>` | Use a specific config file instead of the layered defaults |
 | `--json` | Machine-readable output on stdout (human logs go to stderr) |
 | `--debug` | Show HTTP and retry details |
 
@@ -174,6 +190,10 @@ gac init                 # write .gac.json in this repository
 gac config               # show the resolved configuration (key masked)
 gac config --json        # machine-readable
 ```
+
+`gac config` prints the layer that decided every value (`[flag]`, `[environment]`, `[repo]`,
+`[user]`, `[explicit]` or `[default]`), which is the quickest way to find out why a setting is not
+the one you expected.
 
 Repository config (`.gac.json` or `.git-auto-commit.json`):
 
@@ -195,11 +215,27 @@ User-level defaults live in `~/.config/git-auto-commit/config.json` and accept t
 Keep API keys in environment variables; if a repository config contains `apiKey`, `gac` warns
 because the file may be committed.
 
+### Ignoring files
+
+Put a `.gacignore` at the repository root to keep generated paths out of the prompt without editing
+shared config:
+
+```text
+# one glob per line
+*.log
+fixtures/**
+```
+
+Matching paths are still committed; only their diff body is omitted, exactly like `exclude`.
+
 Environment variables: `GAC_API_KEY`, `GAC_BASE_URL`, `GAC_MODEL`, `GAC_PROVIDER`,
 `GAC_LANGUAGE`, `GAC_MAX_DIFF_CHARS`, `GAC_INSTRUCTIONS`, `GAC_EXCLUDE`, `GAC_TEMPERATURE`,
 `GAC_MAX_TOKENS`, `GAC_TIMEOUT_MS`, `GAC_SPLIT`, `GAC_SELECT`, `GAC_EMOJI`, `GAC_NO_VERIFY`,
 `GAC_FALLBACK`, `GAC_PUSH`, `GAC_TEMPLATE`, `GAC_TEMPLATE_FILE`, `GAC_DEBUG`, and
 `GAC_HOOK_DISABLED=1` to pause agent hooks.
+
+`GAC_PRICE_INPUT` and `GAC_PRICE_OUTPUT` (USD per million tokens) add a cost estimate to the
+timing line; `gac` never guesses a provider's prices on its own.
 
 ## Selective and batched commits
 
@@ -222,7 +258,34 @@ gac --split           # commit everything, but in several commits
   the work-tree version for path-restricted commits, so the index could not be honoured. Stage the
   work-tree version, or use one of the two flags without the other.
 
-Selection is file-level: `gac` does not split hunks inside a single file.
+Selection is file-level by default: `gac` does not split hunks inside a single file unless you add
+`--hunks`.
+
+### Hunk-level selection
+
+`--select` stops at whole files. Add `--hunks` when one file mixes two unrelated changes:
+
+```bash
+gac --select --hunks
+```
+
+Every hunk in the prompt is labelled `[hunk N]`, and the model may answer with
+`"hunks": [{"path": "src/a.ts", "hunks": [1, 3]}]`. The chosen hunks are applied to the index with
+`git apply --cached`, so the rest of the file stays in the work tree, uncommitted.
+
+Hunk mode commits straight from the index, so it needs an empty index (`git reset` first) and cannot
+be combined with `--staged`. A file listed without a `hunks` entry is committed whole.
+
+## Amending the last commit
+
+```bash
+gac --amend          # fold the pending changes into HEAD
+gac --amend -n       # show the message it would write
+```
+
+`gac --amend` reads the previous message, passes it to the model, and rewrites HEAD with a message
+that covers both the old work and the new change. It refuses to run with `--split` or `--select`,
+and warns when HEAD is already pushed because amending rewrites published history.
 
 ## Custom commit templates
 
@@ -320,20 +383,25 @@ Safety rules:
 
 ## How it works
 
-1. **Collect** — `git status --porcelain -z` lists the files, `git diff HEAD` collects the patch,
+1. **Guard** — a merge, rebase, cherry-pick, revert or bisect in progress, or an unresolved conflict,
+   aborts before anything is spent; `--force` overrides the guard.
+2. **Collect** — `git status --porcelain -z` lists the files, `git diff HEAD` collects the patch,
    untracked files and symlinks are turned into `new file` patches. Repositories without a commit
    are diffed against the empty tree.
-2. **Budget** — lockfiles, `dist/`, `node_modules/` and similar paths are listed by name without
-   their diff body. Beyond `--max-diff-chars`, files are cut and the model is told what was omitted.
-3. **Prompt** — the branch, the last ten commit subjects (for style), file stats and the diff are
+3. **Budget** — lockfiles, `dist/`, `node_modules/`, `.gacignore` patterns and similar paths are
+   listed by name without their diff body. Beyond `--max-diff-chars` the budget is shared per file,
+   so one huge file cannot starve the rest, and the model is told what was omitted.
+4. **Prompt** — the branch, the last ten commit subjects (for style), file stats and the diff are
    sent with a strict JSON-only instruction. With `--split`, every file must belong to exactly one
-   commit.
-4. **Validate** — JSON is extracted from prose or code fences; type aliases are normalised, subjects
+   commit; with `--hunks`, every hunk carries a `[hunk N]` label.
+5. **Validate** — JSON is extracted from prose or code fences; type aliases are normalised, subjects
    are trimmed and length-limited, scopes lower-cased, paths must exist in the real change set, and
-   files the model forgot are appended to the last commit.
-5. **Render and commit** — the plan is rendered through the optional commit template; the default
+   files the model forgot are appended to the last commit. An unusable answer triggers one repair
+   call that shows the model its own error before giving up.
+6. **Render and commit** — the plan is rendered through the optional commit template; the default
    mode stages everything and commits. `--split` uses per-file pathspecs, `--select` stages and
-   commits only the chosen files. Deletions, renames and staged deletions are handled explicitly.
+   commits only the chosen files, `--hunks` applies the chosen hunks to the index. Deletions,
+   renames and staged deletions are handled explicitly.
 
 ## Scripting and CI
 
@@ -371,9 +439,11 @@ when empty).
 - `--staged` cannot honour the index for path-restricted commits; `--staged --select` therefore fails
   when a selected file has unstaged edits.
 - `--split` runs the pre-commit hook once per commit, so tools like lint-staged must accept partial
-  staging.
-- No `--amend` or rebase support; `gac` only creates new commits.
-- `--select` is file-level and cannot pick individual hunks.
+  staging; `gac` warns when a hook is installed.
+- No rebase support: `gac` creates new commits or amends the last one, it never rewrites a range.
+- `--hunks` needs an empty index, cannot be combined with `--staged`, and can only pick hunks the
+  model was shown, so a truncated diff limits what can be selected.
+- Commits are refused during a merge, rebase, cherry-pick, revert or bisect unless `--force` is given.
 - Templates are plain placeholder substitution: no conditionals beyond empty-scope cleanup.
 - Commit quality depends on the model; tune `--max-diff-chars` to control cost and context.
 
@@ -382,7 +452,10 @@ when empty).
 ```bash
 npm ci
 npm test             # node --test, uses a fake model server; no network or API key
+npm run test:coverage
 npm run typecheck
+npm run lint         # biome lint
+npm run format       # biome format --write
 npm run build        # dist/ and .d.ts
 node src/cli.ts --help
 ```

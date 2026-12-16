@@ -9,7 +9,7 @@
  * const result = await runAutoCommit({ cwd: root, settings });
  * ```
  */
-export { runAutoCommit, editMessage } from "./commit.ts";
+export { runAutoCommit, editMessage, editMessages } from "./commit.ts";
 export type { RunOptions, RunResult, CommittedEntry } from "./commit.ts";
 export { resolveSettings, redactSettings, maskSecret, userConfigPath, repoConfigPath, DEFAULTS } from "./config.ts";
 export type { ResolvedSettings } from "./config.ts";
