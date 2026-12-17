@@ -970,12 +970,18 @@ test("no textual diff is produced for a metadata-only change", async () => {
     repo.write("run.sh", "#!/bin/sh\necho hi\n");
     repo.git("add", "-A");
     repo.git("commit", "-m", "chore: add script");
+    // Windows has no POSIX mode bits, so update-index is what registers the
+    // change there; on Linux the work tree itself must be executable or the
+    // later `git add --all` would silently reset the index back to 0644.
+    chmodSync(join(repo.path, "run.sh"), 0o755);
     repo.git("update-index", "--chmod=+x", "run.sh");
 
     const result = await runCli(["--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS], {
       cwd: repo.path,
     });
     assert.equal(result.status, 0, result.stderr);
+    assert.equal(repo.commitCount(), 3);
+    assert.equal(repo.subjects().at(-1), "chore: update script mode");
     const prompt = String((server.requests[0]?.body.messages as { content: string }[])[1]?.content);
     assert.match(prompt, /run\.sh/);
   } finally {
