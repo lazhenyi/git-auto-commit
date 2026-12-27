@@ -610,6 +610,38 @@ test(
   },
 );
 
+test(
+  "--select preserves glob pathspec matching inside Git hooks",
+  { skip: process.platform === "win32" ? "needs a POSIX pre-commit hook" : false },
+  async () => {
+    const server = await startFakeServer(() =>
+      planReply({ commits: [{ type: "feat", subject: "add text", files: ["selected.txt"] }] }),
+    );
+    const repo = makeRepo();
+    try {
+      repo.write("selected.txt", "selected\n");
+      repo.write("other.txt", "other\n");
+      const hook = join(repo.path, ".git/hooks/pre-commit");
+      writeFileSync(
+        hook,
+        "#!/bin/sh\ntest \"$(git diff --cached --name-only -- '*.txt')\" = selected.txt\n",
+        "utf8",
+      );
+      chmodSync(hook, 0o755);
+
+      const result = await runCli(
+        ["--select", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+        { cwd: repo.path },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(repo.filesIn("HEAD"), ["selected.txt"]);
+      assert.equal(repo.status(), "?? other.txt");
+    } finally {
+      await server.close();
+    }
+  },
+);
+
 test("--select alone picks one file and reports the rest as uncommitted (JSON)", async () => {
   const server = await startFakeServer(() =>
     planReply({ commits: [{ type: "feat", subject: "add a", files: ["a.txt"] }] }),
