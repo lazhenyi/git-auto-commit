@@ -315,6 +315,12 @@ export function diffText(cwd: string, stagedOnly: boolean): string {
   return result.stdout;
 }
 
+// Per-path magic keeps filenames literal without passing GIT_LITERAL_PATHSPECS
+// to Git hooks (which may themselves rely on glob pathspecs).
+function literalPathspec(path: string): string {
+  return `:(literal)${path}`;
+}
+
 /**
  * Stages only the given paths, tolerating paths that git cannot match
  * (for example a deletion that is already in the index).
@@ -330,14 +336,14 @@ export function stagePaths(cwd: string, paths: string[]): void {
   const toStage = paths.filter((path) => !stagedDeletions.has(path));
   if (toStage.length === 0) return;
 
-  const input = `${toStage.join("\0")}\0`;
+  const input = `${toStage.map(literalPathspec).join("\0")}\0`;
   const args = ["add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"];
   const result = git(args, { cwd, input, allowFailure: true });
   if (result.code === 0) return;
 
   // Fall back to one path at a time so a single stale path does not abort the run.
   for (const path of toStage) {
-    git(["add", "--all", "--", path], { cwd, allowFailure: true });
+    git(["add", "--all", "--", literalPathspec(path)], { cwd, allowFailure: true });
   }
 }
 
@@ -357,7 +363,7 @@ export interface CommitOptions {
   cwd: string;
   message: string;
   body?: string;
-  /** Restrict the commit to these paths (uses a pathspec). */
+  /** Restrict the commit to these literal repository paths. */
   paths?: string[];
   noVerify?: boolean;
   /** Rewrite the current HEAD instead of adding a commit. */
@@ -369,7 +375,9 @@ export function commit(options: CommitOptions): string {
   if (options.body) args.push("-m", options.body);
   if (options.amend) args.push("--amend");
   if (options.noVerify) args.push("--no-verify");
-  if (options.paths && options.paths.length > 0) args.push("--", ...options.paths);
+  if (options.paths && options.paths.length > 0) {
+    args.push("--", ...options.paths.map(literalPathspec));
+  }
 
   const result = git(args, { cwd: options.cwd, allowFailure: true });
   if (result.code !== 0) {

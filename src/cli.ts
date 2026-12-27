@@ -237,7 +237,7 @@ ${color.bold("Behaviour")}
       --no                      Never prompt; exit 1 if a commit is pending
   -n, --dry-run                 Print the message but do not commit
       --no-verify               Pass --no-verify to git commit
-      --fallback                Build a heuristic message if the model fails
+      --fallback                Build a heuristic message if the model fails (except with --select)
       --no-progress             Hide the elapsed time and cost line
       --force                   Commit even during a merge, rebase or cherry-pick
       --json                    Machine-readable output on stdout

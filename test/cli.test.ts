@@ -557,6 +557,91 @@ test("--select --split commits only the chosen batches and leaves the rest untou
   }
 });
 
+test("--select --fallback leaves all changes untouched when the model fails", async () => {
+  const server = await startFakeServer(() => ({ status: 500, raw: "boom" }));
+  const repo = makeRepo();
+  try {
+    repo.write("a.txt", "a\n");
+    repo.write("b.txt", "b\n");
+    repo.git("add", "a.txt");
+    const before = repo.status();
+    const count = repo.commitCount();
+
+    const result = await runCli(
+      ["--select", "--fallback", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+      { cwd: repo.path, env: { GAC_RETRY_DELAY_MS: "1" } },
+    );
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(repo.commitCount(), count);
+    assert.equal(repo.status(), before);
+  } finally {
+    await server.close();
+  }
+});
+
+test(
+  "--select treats pathspec metacharacters in filenames literally",
+  { skip: process.platform === "win32" ? "Windows does not allow '*' in filenames" : false },
+  async () => {
+    const server = await startFakeServer(() =>
+      planReply({ commits: [{ type: "fix", subject: "update literal file", files: ["*"] }] }),
+    );
+    const repo = makeRepo();
+    try {
+      repo.write("*", "before\n");
+      repo.write("b.txt", "before\n");
+      repo.git("add", "--all");
+      repo.git("commit", "-q", "-m", "chore: add files");
+      repo.write("*", "after\n");
+      repo.write("b.txt", "after\n");
+
+      const result = await runCli(
+        ["--select", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+        { cwd: repo.path },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(repo.filesIn("HEAD"), ["*"]);
+      assert.equal(repo.status(), "M b.txt");
+      assert.equal(repo.git("diff", "--cached", "--name-only"), "");
+      assert.equal(repo.git("diff", "--name-only"), "b.txt");
+    } finally {
+      await server.close();
+    }
+  },
+);
+
+test(
+  "--select preserves glob pathspec matching inside Git hooks",
+  { skip: process.platform === "win32" ? "needs a POSIX pre-commit hook" : false },
+  async () => {
+    const server = await startFakeServer(() =>
+      planReply({ commits: [{ type: "feat", subject: "add text", files: ["selected.txt"] }] }),
+    );
+    const repo = makeRepo();
+    try {
+      repo.write("selected.txt", "selected\n");
+      repo.write("other.txt", "other\n");
+      const hook = join(repo.path, ".git/hooks/pre-commit");
+      writeFileSync(
+        hook,
+        "#!/bin/sh\ntest \"$(git diff --cached --name-only -- '*.txt')\" = selected.txt\n",
+        "utf8",
+      );
+      chmodSync(hook, 0o755);
+
+      const result = await runCli(
+        ["--select", "--yes", "--base-url", server.baseUrl, ...MODEL_FLAGS],
+        { cwd: repo.path },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(repo.filesIn("HEAD"), ["selected.txt"]);
+      assert.equal(repo.status(), "?? other.txt");
+    } finally {
+      await server.close();
+    }
+  },
+);
+
 test("--select alone picks one file and reports the rest as uncommitted (JSON)", async () => {
   const server = await startFakeServer(() =>
     planReply({ commits: [{ type: "feat", subject: "add a", files: ["a.txt"] }] }),
