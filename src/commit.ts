@@ -185,7 +185,8 @@ export async function runAutoCommit(options: RunOptions): Promise<RunResult> {
     plan = response.plan;
     usage = response.usage;
   } catch (error) {
-    if (!settings.fallback) throw error;
+    // Selecting files is fail-closed: the heuristic cannot choose a coherent subset.
+    if (!settings.fallback || settings.select) throw error;
     log.warn(`Model call failed (${error instanceof Error ? error.message : String(error)}).`);
     log.warn("Falling back to a heuristic message because `fallback` is enabled.");
     plan = buildFallbackPlan(files);

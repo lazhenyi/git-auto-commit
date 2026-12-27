@@ -331,13 +331,13 @@ export function stagePaths(cwd: string, paths: string[]): void {
   if (toStage.length === 0) return;
 
   const input = `${toStage.join("\0")}\0`;
-  const args = ["add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"];
+  const args = ["--literal-pathspecs", "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"];
   const result = git(args, { cwd, input, allowFailure: true });
   if (result.code === 0) return;
 
   // Fall back to one path at a time so a single stale path does not abort the run.
   for (const path of toStage) {
-    git(["add", "--all", "--", path], { cwd, allowFailure: true });
+    git(["--literal-pathspecs", "add", "--all", "--", path], { cwd, allowFailure: true });
   }
 }
 
@@ -357,7 +357,7 @@ export interface CommitOptions {
   cwd: string;
   message: string;
   body?: string;
-  /** Restrict the commit to these paths (uses a pathspec). */
+  /** Restrict the commit to these literal repository paths. */
   paths?: string[];
   noVerify?: boolean;
   /** Rewrite the current HEAD instead of adding a commit. */
@@ -369,7 +369,10 @@ export function commit(options: CommitOptions): string {
   if (options.body) args.push("-m", options.body);
   if (options.amend) args.push("--amend");
   if (options.noVerify) args.push("--no-verify");
-  if (options.paths && options.paths.length > 0) args.push("--", ...options.paths);
+  if (options.paths && options.paths.length > 0) {
+    args.unshift("--literal-pathspecs");
+    args.push("--", ...options.paths);
+  }
 
   const result = git(args, { cwd: options.cwd, allowFailure: true });
   if (result.code !== 0) {

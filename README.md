@@ -169,7 +169,7 @@ gac hook status                 Show which agents have the hook installed
 | `--instructions <text>` | Extra instructions for the model |
 | `--template <path>` | Render messages from a template file (see below) |
 | `--template-text <text>` | Render messages from an inline template |
-| `--fallback` | Build a heuristic message locally if the model call fails |
+| `--fallback` | Build a heuristic message locally if the model call fails (except with `--select`) |
 | `--no-verify` | Skip git hooks |
 | `--no-progress` | Hide the elapsed-time and token line |
 | `--force` | Commit even during a merge, rebase, cherry-pick, revert or bisect |
@@ -253,7 +253,7 @@ gac --split           # commit everything, but in several commits
   files) is left untouched.
 - Files that were already staged are not swept in; every commit is restricted to its own paths.
 - After committing, `gac` prints `Left uncommitted N file(s): ...`; `--json` exposes `uncommitted`.
-- If the model selects no file, `gac` fails instead of falling back to "commit everything".
+- If the model fails or selects no file, `gac` fails instead of falling back to "commit everything", even with `--fallback`.
 - `--staged --select` refuses to run when a selected file also has unstaged edits: git always takes
   the work-tree version for path-restricted commits, so the index could not be honoured. Stage the
   work-tree version, or use one of the two flags without the other.
